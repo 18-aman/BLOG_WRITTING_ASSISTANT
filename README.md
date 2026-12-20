@@ -76,14 +76,13 @@ BLOG-WRITTING_ASSISTANT/
 │   ├── storage.py, textutil.py, logging_setup.py
 │   └── agents/              # one module per step
 │       ├── router.py  research.py  planner.py  writer.py
-│       ├── editor.py  checks.py    visuals.py
+│       ├── critic.py  editor.py    checks.py  visuals.py
 ├── tests/                   # unit tests (no API keys needed)
-├── eval/topics.txt          # evaluation topics; reports go to eval/results/
+├── eval/topics.txt          # evaluation topics; reports go to eval/results/ (git-ignored)
 ├── Dockerfile, .github/workflows/ci.yml
-├── outputs/                 # generated blogs, one folder each (git-ignored)
-│   ├── history.sqlite       # blog index + version history
-│   └── <slug>-<timestamp>/blog.md + images/
-└── screenshots/
+└── outputs/                 # generated blogs, one folder each (git-ignored)
+    ├── history.sqlite       # blog index + version history
+    └── <slug>-<timestamp>/blog.md + images/
 ```
 
 ---
@@ -260,40 +259,6 @@ docker run -p 8501:8501 --env-file .env blogforge
 ```
 
 Set `APP_PASSWORD` on any deployment others can reach: without it, anyone with the URL can spend your API quota. Generated blogs and `history.sqlite` live in `outputs/`, which is temporary on most free hosts.
-
----
-
-## 📸 Screenshots
-
-### 🏠 Home Page
-
-Enter a topic and generate a complete blog.
-
-![Home Page](screenshots/home_page.png)
-
----
-
-### ⚡ Blog Generation Pipeline
-
-Track every stage of the workflow in real time.
-
-![Generation Pipeline](screenshots/generation_pipeline.png)
-
----
-
-### 📝 Generated Blog Content
-
-View section-wise generated content with rewrite support.
-
-![Generated Blog](screenshots/generated_blog_1.png)
-
----
-
-### 📚 Complete Blog Output
-
-Read the final assembled article.
-
-![Complete Blog](screenshots/generated_blog_2.png)
 
 ---
 

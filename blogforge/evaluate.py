@@ -112,7 +112,8 @@ def evaluate_topic(topic: str, as_of: str, prices: Dict[str, Tuple[float, float]
         facts_fixed=(meta.get("facts_fixed") or 0) + (meta.get("facts_removed") or 0),
         critic_first=meta.get("critic_score_first"),
         critic_final=meta.get("critic_score_final"),
-        output_dir=out.get("output_dir"),
+        # folder name only: reports may be shared, the full local path is private
+        output_dir=Path(out["output_dir"]).name if out.get("output_dir") else None,
         **score_blog(out.get("final") or "", out.get("evidence") or []),
         tokens={m: {"in": u.get("input_tokens", 0), "out": u.get("output_tokens", 0)} for m, u in usage.items()},
         cost_usd=cost_usd(usage, prices),
