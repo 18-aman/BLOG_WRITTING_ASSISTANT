@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import operator
-from typing import Annotated, List, Literal, Optional, TypedDict
+from typing import Annotated, Dict, List, Literal, Optional, TypedDict
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -91,6 +91,9 @@ class BlogMetadata(BaseModel):
     sources_cited: int = 0
     links_removed: int = 0      # links the writers made up that were not in the sources
     editor_edits: int = 0
+    critic_score_first: float = 0.0      # average section score before rewrites (1-10)
+    critic_score_final: float = 0.0      # after rewrites
+    sections_revised: int = 0
     facts_flagged: int = 0               # sentences with numbers no source contains
     facts_fixed: int = 0
     facts_removed: int = 0
@@ -149,8 +152,18 @@ class State(TypedDict):
     recency_days: int
     max_results_per_query: int
 
+    # user choices: tone, audience, length, style_sample (all optional)
+    preferences: dict
+    review_outline: bool  # pause for human approval of the outline
+
     # workers
     sections: Annotated[List[tuple[int, str]], operator.add]
+
+    # critic loop: rewritten sections replace the originals by task id
+    revised: Dict[int, str]
+    reviews: Dict[int, dict]     # task_id -> {"score": int, "issues": [...]}
+    critic_round: int
+    critic_history: List[dict]   # one entry per critique round: {"round", "avg", "weak"}
 
     # reducer/image
     merged_md: str

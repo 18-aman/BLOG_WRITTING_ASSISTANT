@@ -46,7 +46,11 @@ def verify_facts(state: State) -> dict:
     if not claims:
         return {"fact_stats": {"flagged": 0, "fixed": 0, "removed": 0, "remaining": 0}}
 
-    claims = claims[:30]
+    # the same sentence can appear in several sections: treat it as one claim
+    unique = {}
+    for c in claims:
+        unique.setdefault(c.sentence, c)
+    claims = list(unique.values())[:30]
     flagged = "\n".join(
         f"<sentence id=\"{i}\" unsupported=\"{', '.join(c.numbers)}\">{c.sentence}</sentence>"
         for i, c in enumerate(claims)
@@ -71,7 +75,7 @@ def verify_facts(state: State) -> dict:
 
     fixed = removed = kept = 0
     for i, c in enumerate(claims):
-        if md.count(c.sentence) != 1:
+        if c.sentence not in md:
             continue
         new = fixes.get(i)
         if new is not None and new == c.sentence:
@@ -80,13 +84,13 @@ def verify_facts(state: State) -> dict:
         # Accept a rewrite only if it is itself supported; otherwise delete.
         still_bad = grounding.find_unsupported(new, sources) if new else []
         if new and not still_bad:
-            md = md.replace(c.sentence, new, 1)
+            md = md.replace(c.sentence, new)  # every copy
             fixed += 1
         else:
             reason = ("no fix returned" if new is None else "fixer deleted it" if not new
                       else f"rewrite still unsupported {still_bad[0].numbers}")
             logger.info("Fact check removed sentence (%s): %s", reason, c.sentence[:120])
-            md = md.replace(c.sentence, "", 1)
+            md = md.replace(c.sentence, "")
             removed += 1
 
     md = tidy(md)

@@ -9,29 +9,32 @@ import argparse
 import json
 import sys
 import time
+import uuid
 from datetime import date
 
 from blogforge.logging_setup import setup_logging
 
 
-def initial_state(topic: str, as_of: str) -> dict:
+def initial_state(topic: str, as_of: str, preferences: dict | None = None) -> dict:
     return {
+        "preferences": preferences or {},
         "topic": topic, "mode": "", "needs_research": False, "queries": [], "evidence": [],
         "plan": None, "as_of": as_of, "recency_days": 7, "sections": [], "merged_md": "",
         "md_with_placeholders": "", "image_specs": [], "final": "", "metadata": None, "output_dir": "",
     }
 
 
-def run(topic: str, as_of: str | None = None) -> dict:
+def run(topic: str, as_of: str | None = None, preferences: dict | None = None) -> dict:
     """Run the full pipeline once and return the final state."""
     from blogforge import config
     from blogforge.graph import app
 
-    state = initial_state(topic, as_of or date.today().isoformat())
+    state = initial_state(topic, as_of or date.today().isoformat(), preferences)
     return app.invoke(
         state,
         config={
             "max_concurrency": config.MAX_CONCURRENCY,
+            "configurable": {"thread_id": f"cli-{uuid.uuid4()}"},
             "run_name": "blogforge",
             "tags": ["blogforge", "cli"],
             "metadata": {"topic": topic[:200]},
@@ -44,11 +47,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("topic")
     parser.add_argument("--as-of", help="Anchor research to this date (YYYY-MM-DD). Default: today.")
     parser.add_argument("--json", action="store_true", help="Print metadata as JSON instead of a summary.")
+    parser.add_argument("--tone", help='e.g. "Conversational", "Technical deep-dive"')
+    parser.add_argument("--audience", help='e.g. "backend engineers new to databases"')
+    parser.add_argument("--length", choices=["short", "medium", "long"])
+    parser.add_argument("--style-file", help="A text file with a sample of your writing to match.")
     args = parser.parse_args(argv)
+    prefs = {"tone": args.tone, "audience": args.audience, "length": args.length}
+    if args.style_file:
+        with open(args.style_file, encoding="utf-8") as fh:
+            prefs["style_sample"] = fh.read()
 
     setup_logging()
     t = time.time()
-    out = run(args.topic, args.as_of)
+    out = run(args.topic, args.as_of, prefs)
     meta = dict(out.get("metadata") or {})
     meta.update(mode=out.get("mode"), output_dir=out.get("output_dir"), seconds=round(time.time() - t, 1))
     if args.json:

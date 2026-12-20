@@ -1,13 +1,14 @@
 """Planner agent (outline + evidence per section) and the fan-out to writers."""
 from __future__ import annotations
 
-from langgraph.types import Send
+from langgraph.types import Send, interrupt
 
 import logging
 from typing import List
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from blogforge import preferences
 from blogforge.llm import invoke_structured, smart_llm
 from blogforge.schemas import EvidenceItem, Plan, State
 
@@ -16,7 +17,7 @@ logger = logging.getLogger("blogforge")
 
 ORCH_SYSTEM = """You are the editorial director of a technical blog pipeline. Produce the master outline (6–8 tasks) that parallel writers will write. Each writer only sees its own task plus this outline, so make each task self-contained and non-overlapping.
 
-STRUCTURE:
+STRUCTURE (follow <preferences> for section count and total length when given):
 1. Opening (150–200w): hook with a problem/stat/question; state what the reader gains; create tension, don't summarize.
 2–6. Body (200–450w each): one focused idea per section; escalate foundational → advanced; no two sections cover the same point.
 Optional N-1. Practical/code (250–400w): a runnable example or step-by-step.
@@ -66,6 +67,7 @@ def orchestrator_node(state: State) -> dict:
                     f"  <recency_days>{state['recency_days']}</recency_days>\n"
                     f"  {'<force_kind>news_roundup</force_kind>' if forced_kind else ''}\n"
                     f"</request>\n\n"
+                    f"{preferences.for_planner(state.get('preferences'))}\n\n"
                     f"<evidence>\n{_format_evidence_for_planner(evidence)}\n</evidence>"
                 )
             ),
@@ -99,7 +101,56 @@ def fanout(state: State):
                 "recency_days": state["recency_days"],
                 "plan": state["plan"].model_dump(),
                 "evidence": [e.model_dump() for e in state.get("evidence", [])],
+                "preferences": state.get("preferences") or {},
             },
         )
         for task in state["plan"].tasks
     ]
+
+
+# -----------------------------
+# Human-in-the-loop: outline approval
+# -----------------------------
+def review_plan(state: State) -> dict:
+    """Pause after planning so the user can edit the outline (LangGraph interrupt).
+
+    The run is checkpointed; the UI resumes it with
+    Command(resume={"plan": <edited plan dict>}) or {"approve": True}.
+    Skipped unless state["review_outline"] is true (the CLI default is off).
+    """
+    if not state.get("review_outline"):
+        return {}
+    plan: Plan = state["plan"]
+    decision = interrupt({"type": "review_outline", "plan": plan.model_dump()})
+    if not isinstance(decision, dict) or not decision.get("plan"):
+        return {}  # approved unchanged
+    return {"plan": apply_outline_edits(plan, decision["plan"], state.get("evidence") or [])}
+
+
+def apply_outline_edits(original: Plan, edited: dict, evidence: List[EvidenceItem]) -> Plan:
+    """Validate the user's edited outline: renumber tasks 1..n in the new order,
+    give new sections sensible defaults, drop unknown evidence ids."""
+    base = original.model_dump()
+    base.update({k: v for k, v in edited.items() if k != "tasks" and v not in (None, "")})
+    valid_ids = {e.id for e in evidence}
+    tasks = []
+    for t in edited.get("tasks") or []:
+        title = (t.get("title") or "").strip()
+        if not title:
+            continue  # an emptied row means "delete this section"
+        tasks.append({
+            "id": len(tasks) + 1,
+            "title": title,
+            "goal": (t.get("goal") or "").strip() or f"Explain {title.lower()}.",
+            "bullets": t.get("bullets") or [],
+            "target_words": int(t.get("target_words") or 300),
+            "tags": t.get("tags") or [],
+            "requires_research": bool(t.get("requires_research")),
+            "requires_citations": bool(t.get("requires_citations")),
+            "requires_code": bool(t.get("requires_code")),
+            "evidence_ids": [i for i in (t.get("evidence_ids") or []) if i in valid_ids],
+        })
+    if not tasks:
+        raise ValueError("The outline needs at least one section.")
+    base["tasks"] = tasks
+    return Plan(**base)

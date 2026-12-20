@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 
 from blogforge import render
+from blogforge.agents.critic import critic_stats
 from blogforge.storage import new_output_dir
 
 import logging
@@ -230,6 +231,7 @@ def _quality_stats(state: State) -> dict:
         "facts_fixed": int(fs.get("fixed") or 0),
         "facts_removed": int(fs.get("removed") or 0),
         "facts_unsupported_remaining": int(fs.get("remaining") or 0),
+        **critic_stats(state),
     }
 
 

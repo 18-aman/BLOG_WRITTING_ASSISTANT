@@ -59,6 +59,12 @@ STRUCTURED_METHOD = os.getenv(
 # tokens-per-minute limits: keep 1 there, raise to 3-4 on a paid plan.
 MAX_CONCURRENCY = _env_int("MAX_CONCURRENCY", 1)
 
+# ---- Critic loop ----------------------------------------------------------
+# A judge scores every section 1-10; sections below the threshold are
+# rewritten with the judge's notes, then scored again. 0 rounds = no critic.
+CRITIC_MAX_ROUNDS = _env_int("CRITIC_MAX_ROUNDS", 1)
+CRITIC_THRESHOLD = _env_int("CRITIC_THRESHOLD", 7)
+
 # ---- Development cache ----------------------------------------------------
 # When on, identical LLM and Tavily calls are answered from a local cache
 # instead of the API. Saves quota while you iterate on the UI or later

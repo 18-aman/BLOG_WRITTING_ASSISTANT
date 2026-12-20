@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import logging
-from typing import List
+from typing import List, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from blogforge import citations
+from blogforge import citations, preferences
 from blogforge.llm import smart_llm
 from blogforge.schemas import EvidenceItem, Plan, Task
 
@@ -100,7 +100,8 @@ def worker_node(payload: dict) -> dict:
                     f"  <requires_citations>{task.requires_citations}</requires_citations>\n"
                     f"  <writing_cues>\n{bullets_text}\n  </writing_cues>\n"
                     f"</section_spec>\n\n"
-                    f"<evidence>\n{evidence_text or '(none — write no citations)'}\n</evidence>"
+                    f"<evidence>\n{evidence_text or '(none — write no citations)'}\n</evidence>\n\n"
+                    f"{preferences.for_writer(payload.get('preferences'))}"
                 )
             ),
         ]
@@ -134,6 +135,8 @@ def regenerate_section(
     mode: str = "closed_book",
     as_of: str = "",
     recency_days: int = 3650,
+    style: Optional[dict] = None,
+    validate: bool = True,
 ) -> str:
     """
     Regenerate a single section without running the full graph.
@@ -175,11 +178,14 @@ def regenerate_section(
                     f"<original_section>\n{original_section_md}\n</original_section>\n\n"
                     f"<editor_instructions>\n"
                     f"{extra_instructions.strip() if extra_instructions.strip() else '(none — diagnose weaknesses and improve overall quality)'}\n"
-                    f"</editor_instructions>"
+                    f"</editor_instructions>\n\n"
+                    f"{preferences.for_writer(style)}"
                 )
             ),
         ]
     ).content.strip()
 
+    if not validate:  # inside the pipeline: citations are validated later, once
+        return new_section_md
     validated, _ = citations.apply_citations(new_section_md, [e.model_dump() for e in evidence_objs])
     return validated

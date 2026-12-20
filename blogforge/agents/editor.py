@@ -8,6 +8,7 @@ from typing import List, Tuple
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+from blogforge.agents.critic import current_sections
 from blogforge.llm import invoke_structured, smart_llm
 from blogforge.schemas import State
 from blogforge.textutil import tidy
@@ -19,8 +20,8 @@ def merge_content(state: State) -> dict:
     plan = state["plan"]
     if plan is None:
         raise ValueError("merge_content called without plan.")
-    ordered_sections = [md for _, md in sorted(state["sections"], key=lambda x: x[0])]
-    body = "\n\n".join(ordered_sections).strip()
+    # writer output with critic rewrites applied, in outline order
+    body = "\n\n".join(current_sections(state).values()).strip()
     merged_md = f"# {plan.blog_title}\n\n{body}\n"
     return {"merged_md": merged_md}
 

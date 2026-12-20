@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 import re
 import zipfile
 from datetime import date
@@ -8,12 +9,15 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional, List, Iterator, Tuple
 
+import pandas as pd
 import streamlit as st
 
 # ─────────────────────────────────────────────
 # Import your compiled LangGraph app
 # ─────────────────────────────────────────────
-from blogforge import config
+from langgraph.types import Command
+
+from blogforge import config, preferences
 from blogforge.agents.writer import regenerate_section
 from blogforge.graph import app
 from blogforge.logging_setup import setup_logging
@@ -91,17 +95,22 @@ def images_zip(images_dir: Path) -> Optional[bytes]:
 
 def try_stream(
     graph_app,
-    inputs: Dict[str, Any],
+    stream_input: Any,
     run_config: Optional[Dict[str, Any]] = None,
+    start_state: Optional[Dict[str, Any]] = None,
 ) -> Iterator[Tuple[str, Any]]:
     """
     Stream the graph ONCE in 'updates' mode, accumulating each node's output
     into a running state dict. Yields ('updates', step) for live UI, then
-    ('final', accumulated_state). Errors (rate limit, schema error, ...) are
-    raised once; the graph is never re-run.
+    ('final', accumulated_state) — or ('interrupt', value) when the run pauses
+    for outline review. stream_input is the initial state or a resume Command.
+    Errors (rate limit, schema error, ...) are raised once; never re-run.
     """
-    current: Dict[str, Any] = dict(inputs)
-    for step in graph_app.stream(inputs, stream_mode="updates", config=run_config):
+    current: Dict[str, Any] = dict(start_state or (stream_input if isinstance(stream_input, dict) else {}))
+    for step in graph_app.stream(stream_input, stream_mode="updates", config=run_config):
+        if isinstance(step, dict) and "__interrupt__" in step:
+            yield ("interrupt", step["__interrupt__"][0].value)
+            return
         yield ("updates", step)
         if isinstance(step, dict):
             for node_out in step.values():
@@ -241,11 +250,12 @@ def _reading_time(text: str) -> int:
 # ─────────────────────────────────────────────
 # Pipeline node labels
 # ─────────────────────────────────────────────
-PIPELINE_STEPS = ["router", "research", "orchestrator", "worker", "reducer"]
+PIPELINE_STEPS = ["router", "research", "orchestrator", "review_plan", "worker", "reducer"]
 STEP_LABELS = {
     "router":       "🔀 Router",
     "research":     "🔎 Research",
     "orchestrator": "🧩 Plan",
+    "review_plan":  "✋ Review",
     "worker":       "✍️ Write",
     "reducer":      "🖼️ Assemble",
 }
@@ -301,6 +311,8 @@ if "active_node" not in st.session_state:
 # Section rewrite state
 if "regen_open" not in st.session_state:
     st.session_state["regen_open"] = None   # task_id of the open rewrite panel
+if "pending" not in st.session_state:
+    st.session_state["pending"] = None      # a run paused for outline review
 if "regen_history" not in st.session_state:
     st.session_state["regen_history"] = {}  # task_id → list of (label, md) versions
 
@@ -324,6 +336,18 @@ with st.sidebar:
         label_visibility="collapsed",
     )
     as_of = st.date_input("As-of date", value=date.today(), help="Research will be anchored to this date.")
+
+    with st.expander("⚙️ Style & length"):
+        tone = st.selectbox("Tone", preferences.TONES)
+        audience = st.text_input("Audience", placeholder="e.g. backend engineers new to databases")
+        length = st.radio("Length", list(preferences.LENGTHS), index=1, horizontal=True)
+        style_sample = st.text_area(
+            "Match my writing style (optional)",
+            placeholder="Paste a few paragraphs you wrote. The writers copy the voice, not the content.",
+            height=100,
+        )
+    review_outline = st.checkbox("Review the outline before writing", value=True,
+                                 help="Pause after planning so you can edit, add or remove sections.")
 
     run_btn = st.button("🚀 Generate Blog", type="primary", width="stretch")
 
@@ -395,62 +419,28 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
-# Run graph
+# Run graph (new run, or resume after outline review)
 # ─────────────────────────────────────────────
 logs: List[str] = []
 
 def log(msg: str):
     logs.append(msg)
 
-if run_btn:
-    if not topic.strip():
-        st.warning("⚠️ Please enter a topic first.")
-        st.stop()
 
-    # Reset state for new run
-    st.session_state["logs"] = []
-    st.session_state["done_nodes"] = set()
-    st.session_state["active_node"] = None
-
-    inputs: Dict[str, Any] = {
-        "topic": topic.strip(),
-        "mode": "",
-        "needs_research": False,
-        "queries": [],
-        "evidence": [],
-        "plan": None,
-        "as_of": as_of.isoformat(),
-        "recency_days": 7,
-        "sections": [],
-        "merged_md": "",
-        "md_with_placeholders": "",
-        "image_specs": [],
-        "final": "",
-        "metadata": None,
-        "output_dir": "",
-    }
-
-    # Throttle parallel workers so Groq's TPM limit isn't blown by the fanout.
-    run_config: Dict[str, Any] = {
-        "max_concurrency": MAX_CONCURRENCY,
-        # shown in LangSmith when tracing is enabled (LANGSMITH_TRACING=true)
-        "run_name": "blogforge",
-        "tags": ["blogforge", "ui"],
-        "metadata": {"topic": topic.strip()[:200], "as_of": as_of.isoformat()},
-    }
-
-    # ── Live progress area ──
+def run_graph(stream_input: Any, run_config: Dict[str, Any], start_state: Dict[str, Any]) -> None:
+    """Stream one leg of the pipeline with live progress. Ends with st.rerun():
+    either the finished blog, or a pause for outline review."""
     progress_container = st.container()
     with progress_container:
         pipeline_placeholder = st.empty()
         status_placeholder = st.empty()
         detail_placeholder = st.empty()
 
-    current_state: Dict[str, Any] = {}
+    current_state: Dict[str, Any] = dict(start_state)
     last_node = None
-    done_nodes: set = set()
+    done_nodes: set = set(st.session_state.get("done_nodes") or set())
 
-    def _render_live(active: str, done: set, state: dict):
+    def _render_live(active: Optional[str], done: set, state: dict):
         with pipeline_placeholder.container():
             render_pipeline(active, done)
         with detail_placeholder.container():
@@ -471,8 +461,8 @@ if run_btn:
     _render_live(None, done_nodes, current_state)
 
     try:
-        for kind, payload in try_stream(app, inputs, run_config=run_config):
-            if kind in ("updates", "values"):
+        for kind, payload in try_stream(app, stream_input, run_config=run_config, start_state=current_state):
+            if kind == "updates":
                 node_name = None
                 if isinstance(payload, dict) and len(payload) == 1 and isinstance(next(iter(payload.values())), dict):
                     node_name = next(iter(payload.keys()))
@@ -488,10 +478,21 @@ if run_btn:
                 _render_live(node_name, done_nodes, current_state)
                 log(f"[{kind}:{node_name}] {json.dumps(payload, default=str)[:800]}")
 
+            elif kind == "interrupt":
+                # paused for outline review: keep what we have and show the editor
+                done_nodes.add("orchestrator")
+                st.session_state["done_nodes"] = done_nodes
+                st.session_state["pending"] = {
+                    "run_config": run_config,
+                    "state": current_state,
+                    "plan": payload["plan"],
+                }
+                log("[interrupt] waiting for outline approval")
+
             elif kind == "final":
-                out = payload
-                st.session_state["last_out"] = out
-                st.session_state["logs"].extend(logs)
+                st.session_state["last_out"] = payload
+                st.session_state["pending"] = None
+                st.session_state["done_nodes"] = set()
                 for s in PIPELINE_STEPS:
                     done_nodes.add(s)
                 _render_live(None, done_nodes, current_state)
@@ -506,6 +507,110 @@ if run_btn:
 
     st.session_state["logs"].extend(logs)
     st.rerun()
+
+
+resume_payload = st.session_state.pop("resume_payload", None)
+
+if run_btn:
+    if not topic.strip():
+        st.warning("⚠️ Please enter a topic first.")
+        st.stop()
+
+    # Reset state for new run
+    st.session_state["logs"] = []
+    st.session_state["done_nodes"] = set()
+    st.session_state["active_node"] = None
+    st.session_state["pending"] = None
+
+    inputs: Dict[str, Any] = {
+        "topic": topic.strip(),
+        "mode": "",
+        "needs_research": False,
+        "queries": [],
+        "evidence": [],
+        "plan": None,
+        "as_of": as_of.isoformat(),
+        "recency_days": 7,
+        "sections": [],
+        "merged_md": "",
+        "md_with_placeholders": "",
+        "image_specs": [],
+        "final": "",
+        "metadata": None,
+        "output_dir": "",
+        "preferences": {"tone": tone, "audience": audience, "length": length, "style_sample": style_sample},
+        "review_outline": review_outline,
+    }
+
+    run_config: Dict[str, Any] = {
+        # Throttle parallel workers so the provider's TPM limit isn't blown by the fanout.
+        "max_concurrency": MAX_CONCURRENCY,
+        # the checkpoint id of this run (needed to resume after outline review)
+        "configurable": {"thread_id": f"ui-{uuid.uuid4()}"},
+        # shown in LangSmith when tracing is enabled (LANGSMITH_TRACING=true)
+        "run_name": "blogforge",
+        "tags": ["blogforge", "ui"],
+        "metadata": {"topic": topic.strip()[:200], "as_of": as_of.isoformat()},
+    }
+    run_graph(inputs, run_config, inputs)
+
+elif resume_payload is not None and st.session_state.get("pending"):
+    pending = st.session_state["pending"]
+    run_graph(Command(resume=resume_payload), pending["run_config"], pending["state"])
+
+
+# ─────────────────────────────────────────────
+# Outline review (human-in-the-loop)
+# ─────────────────────────────────────────────
+pending = st.session_state.get("pending")
+if pending:
+    plan_p = pending["plan"]
+    tasks_p = plan_p.get("tasks", [])
+    n_ev = len(pending["state"].get("evidence") or [])
+    st.markdown("### 🧩 Review the outline")
+    st.caption(
+        f"The run is paused before writing. Edit titles, goals and lengths; delete a row to drop a section; "
+        f"add a row for a new one. {n_ev} source(s) were found."
+    )
+    render_pipeline("review_plan", st.session_state.get("done_nodes") or set())
+
+    new_title = st.text_input("Blog title", value=plan_p.get("blog_title", ""))
+    by_id = {t["id"]: t for t in tasks_p}
+    table = pd.DataFrame(
+        [{"id": t["id"], "title": t["title"], "goal": t["goal"], "target_words": t["target_words"]} for t in tasks_p]
+    )
+    edited = st.data_editor(
+        table,
+        num_rows="dynamic",
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "id": st.column_config.NumberColumn("#", disabled=True, width="small"),
+            "title": st.column_config.TextColumn("Section title", width="medium", required=True),
+            "goal": st.column_config.TextColumn("What it should cover", width="large"),
+            "target_words": st.column_config.NumberColumn("Words", min_value=80, max_value=900, step=10, width="small"),
+        },
+        key=f"outline_{pending['run_config']['configurable']['thread_id']}",
+    )
+
+    c1, c2, _ = st.columns([1.2, 1, 3])
+    if c1.button("✅ Approve & write", type="primary", width="stretch"):
+        rows = edited.to_dict("records")
+        new_tasks = []
+        for r in rows:
+            orig = by_id.get(int(r["id"])) if pd.notna(r.get("id")) else None
+            new_tasks.append({
+                **(orig or {}),
+                "title": str(r.get("title") or "").strip(),
+                "goal": str(r.get("goal") or "").strip() if pd.notna(r.get("goal")) else "",
+                "target_words": int(r["target_words"]) if pd.notna(r.get("target_words")) else 300,
+            })
+        st.session_state["resume_payload"] = {"plan": {**plan_p, "blog_title": new_title, "tasks": new_tasks}}
+        st.rerun()
+    if c2.button("✕ Discard", width="stretch"):
+        st.session_state["pending"] = None
+        st.rerun()
+    st.stop()
 
 
 # ─────────────────────────────────────────────
@@ -542,6 +647,8 @@ section_count = metadata.get("section_count") or len([l for l in final_md.splitl
 evidence_count = len(out.get("evidence") or [])
 sources_cited = metadata.get("sources_cited")
 facts_fixed = (metadata.get("facts_fixed") or 0) + (metadata.get("facts_removed") or 0)
+q1, q2 = metadata.get("critic_score_first") or 0, metadata.get("critic_score_final") or 0
+quality_label = (f"{q1:g}→{q2:g}" if q2 != q1 else f"{q2:g}") if q2 else "—"
 sources_label = f"{sources_cited}/{evidence_count}" if sources_cited is not None and evidence_count else str(evidence_count)
 has_code = metadata.get("has_code", "```" in final_md)
 has_images = metadata.get("has_images", "![" in final_md)
@@ -555,6 +662,7 @@ st.markdown(f"""
   <div class="stat-card"><div class="stat-val">{section_count}</div><div class="stat-lbl">Sections</div></div>
   <div class="stat-card"><div class="stat-val">{sources_label}</div><div class="stat-lbl">Sources cited</div></div>
   <div class="stat-card"><div class="stat-val">{facts_fixed}</div><div class="stat-lbl">Facts fixed</div></div>
+  <div class="stat-card"><div class="stat-val">{quality_label}</div><div class="stat-lbl">Quality (critic)</div></div>
   <div class="stat-card"><div class="stat-val">{"✓" if has_code else "—"}</div><div class="stat-lbl">Code</div></div>
   <div class="stat-card"><div class="stat-val">{"✓" if has_images else "—"}</div><div class="stat-lbl">Images</div></div>
 </div>
