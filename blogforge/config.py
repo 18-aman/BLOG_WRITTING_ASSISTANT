@@ -87,6 +87,8 @@ COVER_IMAGE = os.getenv("COVER_IMAGE", "none").strip().lower()
 #   images/
 OUTPUT_DIR = PROJECT_ROOT / os.getenv("OUTPUT_DIR", "outputs")
 BLOG_FILENAME = "blog.md"
+# Index of generated blogs and every version of their text (rewrites, restores).
+HISTORY_DB = Path(os.getenv("HISTORY_DB", str(OUTPUT_DIR / "history.sqlite")))
 
 # ---- Publishing (optional) ---------------------------------------------
 # Posts are created as drafts unless you choose otherwise in the UI.

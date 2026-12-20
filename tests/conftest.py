@@ -14,6 +14,12 @@ from blogforge.agents.editor import Edit, EditPlan
 from blogforge.schemas import KeptSource, Plan, RouterDecision, SourceSelection, Task, VisualPlan, VisualSpec
 
 
+@pytest.fixture(autouse=True)
+def _isolated_history(tmp_path, monkeypatch):
+    """Never let a test read or write the real outputs/history.sqlite."""
+    monkeypatch.setattr(config, "HISTORY_DB", tmp_path / "history.sqlite")
+
+
 def _tiny_png() -> bytes:
     from PIL import Image
 
@@ -99,6 +105,7 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setattr(render, "check_mermaid", lambda code: '<svg viewBox="0 0 400 200">')
     monkeypatch.setattr(render, "render_mermaid_png", lambda code, width=1200: _tiny_png())
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(config, "HISTORY_DB", tmp_path / "outputs" / "history.sqlite")
     monkeypatch.setattr(config, "CRITIC_MAX_ROUNDS", 1)
     monkeypatch.setattr(config, "COVER_IMAGE", "none")
     return SimpleNamespace(llm=llm, reviews=reviews)

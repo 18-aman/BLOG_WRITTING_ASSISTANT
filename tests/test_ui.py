@@ -67,3 +67,45 @@ def test_export_tab_and_publish_draft(fake, monkeypatch):
     assert sent["key"] == "secret-key"
     assert sent["payload"]["article"]["published"] is False
     assert any("Draft saved: https://dev.to/me/test-post" in s.value for s in at.success)
+
+
+def test_history_survives_restart_and_restores(fake):
+    from blogforge import history
+
+    at = AppTest.from_file("frontend.py", default_timeout=120).run()
+    at.sidebar.text_area[0].input("How B-trees work").run()
+    at.sidebar.checkbox[0].uncheck().run()
+    _button(at, "Generate").click().run()
+    assert not at.exception, at.exception
+    blog_id = at.session_state["last_out"]["history_id"]
+    assert [v["kind"] for v in history.versions(blog_id)] == ["generated"]
+
+    # rewrite the first section
+    next(b for b in at.button if "Rewrite" in b.label).click().run()
+    _button(at, "Regenerate Section").click().run()
+    assert not at.exception, at.exception
+    vers = history.versions(blog_id)
+    assert [v["kind"] for v in vers] == ["generated", "rewrite"]
+    assert vers[1]["section"]
+
+    # "restart": a fresh session finds the blog in the sidebar and loads it
+    at2 = AppTest.from_file("frontend.py", default_timeout=120).run()
+    assert not at2.exception, at2.exception
+    blog_list = next(r for r in at2.sidebar.radio if r.label == "Select blog")
+    assert "Test Post" in blog_list.options[0]
+    _button(at2, "Load").click().run()
+    out = at2.session_state["last_out"]
+    assert out["history_id"] == blog_id and out["plan"]["tasks"]
+    assert len(out["evidence"]) == len(at.session_state["last_out"].get("evidence") or [])
+
+    # the section rewrite history is still there after the restart
+    next(b for b in at2.button if "Rewrite" in b.label).click().run()
+    assert any("v1 · original" in o for s in at2.selectbox for o in s.options)
+
+    # restore the original generated text from the History tab
+    at2.selectbox(key="hist_version").select(vers[0]["id"]).run()
+    assert any("diff" in str(c.language) for c in at2.code)
+    _button(at2, "Restore this whole version").click().run()
+    assert not at2.exception, at2.exception
+    assert [v["kind"] for v in history.versions(blog_id)] == ["generated", "rewrite", "restore"]
+    assert at2.session_state["last_out"]["final"] == history.version_text(vers[0]["id"])

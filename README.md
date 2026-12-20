@@ -23,6 +23,7 @@
 - 🎛️ Tone, audience and length presets, plus "match my writing style" from a pasted sample
 - 📤 Export to Markdown, standalone HTML (images embedded), Word (.docx), PDF, and Hugo/Jekyll posts with YAML front matter
 - 🚀 Publish to Dev.to or Hashnode as a draft (or live), with diagrams re-linked to public image URLs
+- 🕘 Saved history in SQLite: every blog with its plan and sources, every rewrite and restore as a version, with diffs and one-click restore
 - 🎨 Interactive Streamlit interface
 - 📝 Complete blog generation from a single topic
 
@@ -68,12 +69,14 @@ BLOG-WRITTING_ASSISTANT/
 │   ├── render.py            # Mermaid / chart / cover rendering
 │   ├── export.py            # HTML / DOCX / PDF / front matter
 │   ├── publish.py           # Dev.to and Hashnode drafts
+│   ├── history.py           # SQLite history of blogs and versions
 │   ├── storage.py, textutil.py, logging_setup.py
 │   └── agents/              # one module per step
 │       ├── router.py  research.py  planner.py  writer.py
 │       ├── editor.py  checks.py    visuals.py
 ├── tests/                   # unit tests (no API keys needed)
 ├── outputs/                 # generated blogs, one folder each (git-ignored)
+│   ├── history.sqlite       # blog index + version history
 │   └── <slug>-<timestamp>/blog.md + images/
 └── screenshots/
 ```
@@ -260,7 +263,6 @@ pip install -r requirements.txt
 ## 🔮 Future Improvements
 
 - 🌐 Deployment on Streamlit Cloud
-- 💾 Persistent chat memory
 - 📚 Blog templates and customization
 
 ---

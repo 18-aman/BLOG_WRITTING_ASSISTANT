@@ -92,6 +92,12 @@ def main(argv: list[str] | None = None) -> int:
     out = run(args.topic, args.as_of, prefs)
     meta = dict(out.get("metadata") or {})
     meta.update(mode=out.get("mode"), output_dir=out.get("output_dir"), seconds=round(time.time() - t, 1))
+    try:
+        from blogforge import history
+
+        meta["history_id"] = history.record_blog(out)
+    except Exception as e:  # history is a convenience; never fail the run for it
+        print(f"(could not save to history: {e})", file=sys.stderr)
     if formats and out.get("final") and out.get("output_dir"):
         meta["exports"] = write_exports(out["final"], Path(out["output_dir"]), formats)
     if args.json:

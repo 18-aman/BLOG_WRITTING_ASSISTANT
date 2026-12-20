@@ -17,7 +17,7 @@ import streamlit as st
 # ─────────────────────────────────────────────
 from langgraph.types import Command
 
-from blogforge import config, export, preferences, publish
+from blogforge import config, export, history, preferences, publish
 from blogforge.agents.writer import regenerate_section
 from blogforge.graph import app
 from blogforge.logging_setup import setup_logging
@@ -244,6 +244,43 @@ def read_md_file(p: Path) -> str:
     return p.read_text(encoding="utf-8", errors="replace")
 
 
+def basic_metadata(md_text: str) -> Dict[str, Any]:
+    return {
+        "word_count": _count_words_approx(md_text),
+        "reading_time_minutes": _reading_time(md_text),
+        "section_count": len([l for l in md_text.splitlines() if l.startswith("## ")]),
+        "has_code": "```" in md_text,
+        "has_images": "![" in md_text,
+    }
+
+
+def out_from_history(blog: Dict[str, Any]) -> Dict[str, Any]:
+    """Rebuild the page state of a saved blog, including its plan and sources."""
+    md_text = blog["final"]
+    metadata = {**(blog.get("metadata") or {}), **basic_metadata(md_text)}
+    metadata.setdefault("generated_at", blog["created_at"][:10])
+    return {
+        "plan": blog.get("plan"),
+        "evidence": blog.get("evidence") or [],
+        "image_specs": [],
+        "final": md_text,
+        "output_dir": blog["output_dir"],
+        "topic": blog.get("topic") or "",
+        "mode": blog.get("mode") or "",
+        "metadata": metadata,
+        "history_id": blog["id"],
+    }
+
+
+def record_change(out: Dict[str, Any], kind: str, **info: Any) -> None:
+    """Save a rewrite/restore as a new version (if the blog is tracked)."""
+    if out.get("history_id"):
+        try:
+            history.add_version(out["history_id"], out["final"], kind, **info)
+        except Exception as e:
+            st.warning(f"Could not save this version to history: {e}")
+
+
 def extract_title_from_md(md: str, fallback: str) -> str:
     for line in md.splitlines():
         if line.startswith("# "):
@@ -368,56 +405,54 @@ with st.sidebar:
     st.divider()
     st.markdown("**📂 Past Blogs**")
 
-    past_files = list_past_blogs()
-    if not past_files:
-        st.caption("No saved blogs yet. Generated blogs are saved as .md files in the working directory.")
-        selected_md_file = None
+    hist_query = st.text_input("Search past blogs", key="hist_q", placeholder="🔎 Search titles and topics",
+                               label_visibility="collapsed")
+    try:
+        history.sync_outputs()  # picks up blogs generated before history existed
+        past_rows = history.list_blogs(hist_query, limit=40)
+    except Exception as e:  # a broken history DB must not break the app
+        past_rows = []
+        st.caption(f"History unavailable: {e}")
+    # Older single-file blogs (<slug>.md in the project root) are not tracked.
+    legacy_files = [p for p in list_past_blogs() if p.parent == config.PROJECT_ROOT]
+    if hist_query.strip():
+        legacy_files = [p for p in legacy_files if hist_query.strip().lower() in p.stem.lower()]
+
+    options: List[str] = []
+    pick: Dict[str, Tuple[str, Any]] = {}
+    for r in past_rows:
+        title = r["title"] or Path(r["output_dir"]).name
+        label = f"{title[:38]}{'…' if len(title) > 38 else ''} · {r['updated_at'][5:10]}"
+        if label in pick:
+            label = f"{label} #{r['id']}"
+        options.append(label)
+        pick[label] = ("db", r)
+    for p in legacy_files[:20]:
+        label = f"{p.stem[:38]} · file"
+        options.append(label)
+        pick[label] = ("file", p)
+
+    if not options:
+        st.caption("No saved blogs yet. Each generated blog is saved in outputs/ and listed here.")
     else:
-        options: List[str] = []
-        file_by_label: Dict[str, Path] = {}
-        for p in past_files[:40]:
-            try:
-                md_text = read_md_file(p)
-                title = extract_title_from_md(md_text, p.stem)
-                wc = _count_words_approx(md_text)
-                rt = _reading_time(md_text)
-                label = f"{title[:42]}{'…' if len(title) > 42 else ''}"
-            except Exception:
-                label = p.stem
-            if label in file_by_label:  # same title twice: add the date to tell them apart
-                label = f"{label} · {p.parent.name[-15:]}"
-            options.append(label)
-            file_by_label[label] = p
-
-        selected_label = st.radio(
-            "Select blog",
-            options=options,
-            index=0,
-            label_visibility="collapsed",
-        )
-        selected_md_file = file_by_label.get(selected_label)
-
-        col_load, col_del = st.columns([2, 1])
-        with col_load:
-            if st.button("📂 Load", width="stretch"):
-                if selected_md_file:
-                    md_text = read_md_file(selected_md_file)
-                    st.session_state["last_out"] = {
-                        "plan": None,
-                        "evidence": [],
-                        "image_specs": [],
-                        "final": md_text,
-                        "output_dir": str(selected_md_file.parent),
-                        "metadata": {
-                            "word_count": _count_words_approx(md_text),
-                            "reading_time_minutes": _reading_time(md_text),
-                            "section_count": len([l for l in md_text.splitlines() if l.startswith("## ")]),
-                            "has_code": "```" in md_text,
-                            "has_images": "![" in md_text,
-                            "generated_at": selected_md_file.stat().st_mtime,
-                        },
-                    }
-                    st.rerun()
+        selected_label = st.radio("Select blog", options=options, index=0, label_visibility="collapsed")
+        source, item = pick[selected_label]
+        if source == "db":
+            st.caption(
+                f"{item['word_count'] or 0:,} words · {item['versions']} version(s)"
+                + (f" · {item['mode'].replace('_', ' ')}" if item.get("mode") else "")
+            )
+        if st.button("📂 Load", width="stretch"):
+            if source == "db":
+                st.session_state["last_out"] = out_from_history(history.get_blog(item["id"]))
+            else:
+                md_text = read_md_file(item)
+                st.session_state["last_out"] = {
+                    "plan": None, "evidence": [], "image_specs": [], "final": md_text,
+                    "output_dir": str(item.parent), "metadata": basic_metadata(md_text),
+                }
+            st.session_state["regen_open"] = None
+            st.rerun()
 
 
 # ─────────────────────────────────────────────
@@ -503,6 +538,10 @@ def run_graph(stream_input: Any, run_config: Dict[str, Any], start_state: Dict[s
                 log("[interrupt] waiting for outline approval")
 
             elif kind == "final":
+                try:
+                    payload["history_id"] = history.record_blog(payload)
+                except Exception as e:
+                    log(f"[history] could not save: {e}")
                 st.session_state["last_out"] = payload
                 st.session_state["pending"] = None
                 st.session_state["done_nodes"] = set()
@@ -684,12 +723,13 @@ st.markdown(f"""
 # ─────────────────────────────────────────────
 # Tabs
 # ─────────────────────────────────────────────
-tab_preview, tab_plan, tab_evidence, tab_images, tab_export, tab_logs = st.tabs([
+tab_preview, tab_plan, tab_evidence, tab_images, tab_export, tab_history, tab_logs = st.tabs([
     "📝 Preview",
     "🧩 Plan",
     "🔎 Evidence",
     "🖼️ Visuals",
     "📦 Export",
+    "🕘 History",
     "🧾 Logs",
 ])
 
@@ -820,10 +860,14 @@ with tab_preview:
                         st.session_state["regen_open"] = None
                         st.rerun()
 
-                history = st.session_state["regen_history"].get(str(task_id), [])
+                hid = out.get("history_id")
+                if hid:
+                    history_list = history.section_history(hid, str(task_id))
+                else:
+                    history_list = st.session_state["regen_history"].get(str(task_id), [])
                 with col_hist:
-                    if history:
-                        hist_labels = [h["label"] for h in history]
+                    if history_list:
+                        hist_labels = [h["label"] for h in history_list]
                         selected_version = st.selectbox(
                             "Restore version",
                             options=["— current —"] + hist_labels,
@@ -834,7 +878,7 @@ with tab_preview:
                             "⏪ Restore", key=f"restore_{idx}_{task_id}", width="stretch"
                         ):
                             restore_md = next(
-                                (h["md"] for h in history if h["label"] == selected_version), None
+                                (h["md"] for h in history_list if h["label"] == selected_version), None
                             )
                             if restore_md:
                                 updated_sections[idx] = {
@@ -847,6 +891,8 @@ with tab_preview:
                                 out_copy = dict(st.session_state["last_out"])
                                 out_copy["final"] = new_final
                                 save_blog(out_copy)
+                                record_change(out_copy, "restore", section_key=str(task_id),
+                                              section=f"{heading_text} ({selected_version})")
                                 st.session_state["last_out"] = out_copy
                                 st.session_state["regen_open"] = None
                                 st.rerun()
@@ -856,10 +902,11 @@ with tab_preview:
                 if run_regen:
                     with st.spinner(f"Rewriting *{heading_text}*…"):
                         try:
-                            old_label = f"v{len(history) + 1} · original" if not history else f"v{len(history) + 1}"
-                            hist_entry = {"label": old_label, "md": sec["body"]}
-                            history_updated = history + [hist_entry]
-                            st.session_state["regen_history"][str(task_id)] = history_updated
+                            if not hid:  # untracked blog: keep versions for this session only
+                                old_label = f"v{len(history_list) + 1} · original" if not history_list else f"v{len(history_list) + 1}"
+                                st.session_state["regen_history"][str(task_id)] = history_list + [
+                                    {"label": old_label, "md": sec["body"]}
+                                ]
 
                             ev_list = []
                             for e in evidence_raw:
@@ -925,6 +972,8 @@ with tab_preview:
                                 out_copy["metadata"]["reading_time_minutes"] = max(1, round(wc / 200))
                             out_copy["sections_rewritten"] = out_copy.get("sections_rewritten", 0) + 1
                             save_blog(out_copy)
+                            record_change(out_copy, "rewrite", section_key=str(task_id), section=heading_text,
+                                          instructions=instructions or None, before=sec["body"])
                             st.session_state["last_out"] = out_copy
                             st.session_state["regen_open"] = None
                             st.rerun()
@@ -936,7 +985,10 @@ with tab_preview:
             render_markdown_with_local_images(sec["full"], blog_base_dir(out))
             st.markdown('</div>', unsafe_allow_html=True)
 
-        total_rewrites = sum(len(v) for v in st.session_state["regen_history"].values())
+        if out.get("history_id"):
+            total_rewrites = sum(1 for v in history.versions(out["history_id"]) if v["kind"] == "rewrite")
+        else:
+            total_rewrites = sum(len(v) for v in st.session_state["regen_history"].values())
         if total_rewrites:
             st.markdown(
                 f'<div style="margin-top:20px;padding:10px 16px;background:var(--surface);'
@@ -1255,6 +1307,59 @@ with tab_export:
             st.markdown("**Constraints applied:**")
             for c in constraints:
                 st.markdown(f"- {c}")
+
+# ────────── HISTORY ──────────
+with tab_history:
+    hid = out.get("history_id")
+    if not hid:
+        st.info("This blog is not tracked in the history database (older single-file blogs are not).")
+    else:
+        vers = history.versions(hid)
+        st.markdown(f"**{len(vers)} saved version(s)** · stored in `{config.HISTORY_DB.name}`")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "#": i + 1,
+                    "When": v["created_at"].replace("T", " "),
+                    "Change": v["kind"],
+                    "Section": v["section"] or "—",
+                    "Instructions": v["instructions"] or "",
+                    "Words": v["word_count"],
+                }
+                for i, v in enumerate(vers)
+            ]),
+            hide_index=True,
+            width="stretch",
+        )
+        if vers:
+            labels = {
+                v["id"]: f"#{i + 1} · {v['kind']} · {v['created_at'].replace('T', ' ')}"
+                + (f" · {v['section']}" if v["section"] else "")
+                for i, v in enumerate(vers)
+            }
+            choice = st.selectbox(
+                "Compare a version with the current text",
+                options=[v["id"] for v in reversed(vers)],
+                format_func=labels.get,
+                key="hist_version",
+            )
+            old_text = history.version_text(choice)
+            changes = history.diff(old_text, final_md)
+            if not changes:
+                st.success("This version is identical to the current text.")
+            else:
+                added = sum(1 for l in changes.splitlines() if l.startswith("+") and not l.startswith("+++"))
+                removed = sum(1 for l in changes.splitlines() if l.startswith("-") and not l.startswith("---"))
+                st.caption(f"Current text vs this version: +{added} / −{removed} lines")
+                st.code(changes, language="diff")
+                if st.button("⏪ Restore this whole version", key="hist_restore"):
+                    out_copy = dict(out)
+                    out_copy["final"] = old_text
+                    out_copy["metadata"] = {**(out.get("metadata") or {}), **basic_metadata(old_text)}
+                    save_blog(out_copy)
+                    record_change(out_copy, "restore", section=labels[choice])
+                    st.session_state["last_out"] = out_copy
+                    st.rerun()
 
 # ────────── LOGS ──────────
 with tab_logs:
