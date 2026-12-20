@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import hmac
 import json
-import os
+import uuid
 import re
 import zipfile
 from datetime import date
@@ -15,13 +16,18 @@ import streamlit as st
 # ─────────────────────────────────────────────
 # Import your compiled LangGraph app
 # ─────────────────────────────────────────────
-from backend import app, regenerate_section
+from langgraph.types import Command
 
-# How many writer workers may run in parallel. Groq's free tier has a tight
-# tokens-per-minute limit, so fanning out 6–8 sections at once trips
-# rate_limit_exceeded. Serialize (1) on the free tier; bump to 2 once you trim
-# prompts / upgrade tier.
-MAX_CONCURRENCY = 1
+from blogforge import config, export, history, preferences, publish
+from blogforge.agents.writer import regenerate_section
+from blogforge.graph import app
+from blogforge.logging_setup import setup_logging
+
+setup_logging()
+
+# How many writer workers may run in parallel (MAX_CONCURRENCY in .env).
+# Free tiers have tight tokens-per-minute limits: keep 1 there.
+MAX_CONCURRENCY = config.MAX_CONCURRENCY
 
 # ─────────────────────────────────────────────
 # Page config — must be first Streamlit call
@@ -36,469 +42,19 @@ st.set_page_config(
 # ─────────────────────────────────────────────
 # Custom CSS — editorial dark theme
 # ─────────────────────────────────────────────
-st.markdown("""
-<style>
-/* ── Fonts ── */
-@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
+_CSS = (Path(__file__).parent / "ui" / "styles.css").read_text(encoding="utf-8")
+st.markdown(f"<style>{_CSS}</style>", unsafe_allow_html=True)
 
-/* ── Root palette ── */
-:root {
-    --bg:        #0f0f11;
-    --surface:   #17171a;
-    --surface2:  #1e1e23;
-    --border:    #2a2a32;
-    --border2:   #363640;
-    --amber:     #f5a623;
-    --amber-dim: #b87816;
-    --amber-glow:#f5a62322;
-    --text:      #e8e8ee;
-    --muted:     #888894;
-    --green:     #3ecf8e;
-    --red:       #f66;
-    --blue:      #60a5fa;
-    --purple:    #a78bfa;
-}
-
-/* ── Global ── */
-html, body, .stApp {
-    background-color: var(--bg) !important;
-    color: var(--text) !important;
-    font-family: 'Inter', sans-serif;
-}
-
-/* ── Sidebar ── */
-[data-testid="stSidebar"] {
-    background-color: var(--surface) !important;
-    border-right: 1px solid var(--border) !important;
-}
-[data-testid="stSidebar"] * {
-    color: var(--text) !important;
-}
-
-/* ── Header / title ── */
-.brand-header {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    margin-bottom: 4px;
-}
-.brand-title {
-    font-family: 'Instrument Serif', serif;
-    font-size: 2.4rem;
-    color: var(--text);
-    letter-spacing: -0.02em;
-    margin: 0;
-}
-.brand-dot {
-    color: var(--amber);
-}
-.brand-sub {
-    font-size: 0.78rem;
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.12em;
-    font-weight: 500;
-}
-
-/* ── Stat cards ── */
-.stat-row {
-    display: flex;
-    gap: 12px;
-    margin: 16px 0 24px;
-    flex-wrap: wrap;
-}
-.stat-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 14px 20px;
-    flex: 1;
-    min-width: 110px;
-    transition: border-color 0.2s;
-}
-.stat-card:hover { border-color: var(--border2); }
-.stat-val {
-    font-family: 'Instrument Serif', serif;
-    font-size: 1.9rem;
-    color: var(--amber);
-    line-height: 1;
-    margin-bottom: 4px;
-}
-.stat-lbl {
-    font-size: 0.72rem;
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-}
-
-/* ── Pipeline progress ── */
-.pipeline {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 20px 0;
-    flex-wrap: wrap;
-}
-.pipe-step {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 14px;
-    border-radius: 20px;
-    font-size: 0.78rem;
-    font-weight: 500;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--muted);
-    transition: all 0.3s;
-}
-.pipe-step.active {
-    border-color: var(--amber);
-    background: var(--amber-glow);
-    color: var(--amber);
-}
-.pipe-step.done {
-    border-color: var(--green);
-    background: #3ecf8e15;
-    color: var(--green);
-}
-.pipe-arrow { color: var(--border2); font-size: 0.9rem; }
-
-/* ── Evidence cards ── */
-.evidence-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 14px 16px;
-    margin-bottom: 10px;
-    transition: border-color 0.2s;
-}
-.evidence-card:hover { border-color: var(--border2); }
-.ev-title {
-    font-weight: 500;
-    font-size: 0.9rem;
-    color: var(--text);
-    margin-bottom: 6px;
-}
-.ev-url {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.72rem;
-    color: var(--blue);
-    word-break: break-all;
-    margin-bottom: 6px;
-}
-.ev-meta {
-    font-size: 0.72rem;
-    color: var(--muted);
-}
-.ev-snippet {
-    font-size: 0.82rem;
-    color: var(--muted);
-    margin-top: 6px;
-    font-style: italic;
-    border-left: 2px solid var(--border2);
-    padding-left: 10px;
-}
-.badge {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 4px;
-    font-size: 0.68rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-}
-.badge-green  { background:#3ecf8e22; color: var(--green); border:1px solid #3ecf8e44; }
-.badge-amber  { background:#f5a62322; color: var(--amber); border:1px solid #f5a62344; }
-.badge-purple { background:#a78bfa22; color: var(--purple); border:1px solid #a78bfa44; }
-.badge-blue   { background:#60a5fa22; color: var(--blue);   border:1px solid #60a5fa44; }
-.badge-muted  { background:#88889422; color: var(--muted);  border:1px solid #88889444; }
-
-/* ── Task cards ── */
-.task-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--amber);
-    border-radius: 0 8px 8px 0;
-    padding: 14px 16px;
-    margin-bottom: 10px;
-}
-.task-id {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.68rem;
-    color: var(--amber);
-    font-weight: 600;
-    margin-bottom: 4px;
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-}
-.task-title {
-    font-weight: 600;
-    font-size: 0.92rem;
-    color: var(--text);
-    margin-bottom: 6px;
-}
-.task-goal {
-    font-size: 0.8rem;
-    color: var(--muted);
-    margin-bottom: 8px;
-    font-style: italic;
-}
-.task-meta {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    align-items: center;
-}
-
-/* ── Mode badge in sidebar ── */
-.mode-indicator {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    border-radius: 8px;
-    margin-top: 8px;
-    font-size: 0.82rem;
-    font-weight: 500;
-}
-.mode-closed { background:#3ecf8e15; color: var(--green);  border:1px solid #3ecf8e30; }
-.mode-hybrid { background:#f5a62315; color: var(--amber);  border:1px solid #f5a62330; }
-.mode-open   { background:#60a5fa15; color: var(--blue);   border:1px solid #60a5fa30; }
-
-/* ── Markdown preview ── */
-.preview-wrap {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 36px 48px;
-    max-width: 820px;
-}
-.preview-wrap h1 {
-    font-family: 'Instrument Serif', serif !important;
-    font-size: 2.2rem !important;
-    color: var(--text) !important;
-    border-bottom: 1px solid var(--border) !important;
-    padding-bottom: 16px !important;
-    margin-bottom: 28px !important;
-}
-.preview-wrap h2 {
-    font-family: 'Instrument Serif', serif !important;
-    font-size: 1.45rem !important;
-    color: var(--text) !important;
-    margin-top: 36px !important;
-}
-.preview-wrap h3 {
-    font-size: 1.05rem !important;
-    color: var(--amber) !important;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    font-weight: 600;
-    font-size: 0.82rem !important;
-    margin-top: 24px !important;
-}
-.preview-wrap p { line-height: 1.75; color: #d0d0da; }
-.preview-wrap code {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.84em;
-    background: var(--surface2);
-    padding: 2px 6px;
-    border-radius: 4px;
-    color: var(--amber);
-}
-.preview-wrap pre {
-    background: var(--surface2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 16px 20px;
-    overflow-x: auto;
-}
-.preview-wrap pre code {
-    background: none;
-    padding: 0;
-    color: #c0c0cc;
-}
-.preview-wrap blockquote {
-    border-left: 3px solid var(--amber);
-    padding-left: 16px;
-    color: var(--muted);
-    font-style: italic;
-}
-.preview-wrap a { color: var(--blue); }
-
-/* ── SEO panel ── */
-.seo-panel {
-    background: var(--surface2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 16px 20px;
-    margin-top: 16px;
-}
-.seo-label {
-    font-size: 0.72rem;
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-    color: var(--muted);
-    font-weight: 600;
-    margin-bottom: 8px;
-}
-.keyword-chip {
-    display: inline-block;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 3px 10px;
-    font-size: 0.78rem;
-    color: var(--text);
-    margin: 3px 3px 3px 0;
-    font-family: 'JetBrains Mono', monospace;
-}
-
-/* ── Log area ── */
-.log-entry {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.74rem;
-    color: var(--muted);
-    padding: 4px 0;
-    border-bottom: 1px solid var(--border);
-}
-
-/* ── Buttons ── */
-.stButton > button {
-    background: var(--amber) !important;
-    color: #0f0f11 !important;
-    border: none !important;
-    font-weight: 600 !important;
-    border-radius: 8px !important;
-    padding: 10px 24px !important;
-    font-size: 0.9rem !important;
-    transition: opacity 0.2s !important;
-}
-.stButton > button:hover { opacity: 0.88 !important; }
-.stButton > button[kind="secondary"] {
-    background: var(--surface2) !important;
-    color: var(--text) !important;
-    border: 1px solid var(--border) !important;
-}
-.stDownloadButton > button {
-    background: var(--surface2) !important;
-    color: var(--text) !important;
-    border: 1px solid var(--border) !important;
-    font-weight: 500 !important;
-    border-radius: 8px !important;
-}
-.stDownloadButton > button:hover {
-    border-color: var(--amber) !important;
-    color: var(--amber) !important;
-}
-
-/* ── Text inputs ── */
-.stTextArea textarea, .stTextInput input {
-    background: var(--surface2) !important;
-    color: var(--text) !important;
-    border: 1px solid var(--border) !important;
-    border-radius: 8px !important;
-    font-family: 'Inter', sans-serif !important;
-}
-.stTextArea textarea:focus, .stTextInput input:focus {
-    border-color: var(--amber) !important;
-    box-shadow: 0 0 0 2px var(--amber-glow) !important;
-}
-
-/* ── Date input ── */
-.stDateInput input {
-    background: var(--surface2) !important;
-    color: var(--text) !important;
-    border: 1px solid var(--border) !important;
-    border-radius: 8px !important;
-}
-
-/* ── Tabs ── */
-.stTabs [data-baseweb="tab-list"] {
-    background: transparent !important;
-    border-bottom: 1px solid var(--border) !important;
-    gap: 0 !important;
-}
-.stTabs [data-baseweb="tab"] {
-    background: transparent !important;
-    color: var(--muted) !important;
-    border: none !important;
-    padding: 10px 20px !important;
-    font-size: 0.84rem !important;
-    font-weight: 500 !important;
-    border-bottom: 2px solid transparent !important;
-}
-.stTabs [aria-selected="true"] {
-    color: var(--amber) !important;
-    border-bottom-color: var(--amber) !important;
-}
-
-/* ── Dividers ── */
-hr { border-color: var(--border) !important; }
-
-/* ── Selectbox ── */
-.stSelectbox div[data-baseweb="select"] > div {
-    background: var(--surface2) !important;
-    border-color: var(--border) !important;
-    color: var(--text) !important;
-    border-radius: 8px !important;
-}
-
-/* ── Expander ── */
-.streamlit-expanderHeader {
-    background: var(--surface) !important;
-    color: var(--text) !important;
-    border-radius: 8px !important;
-}
-
-/* ── Info / warning ── */
-.stAlert {
-    background: var(--surface2) !important;
-    border-radius: 8px !important;
-    border: 1px solid var(--border) !important;
-}
-
-/* ── Section rewrite panel ── */
-.section-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 16px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    margin: 24px 0 6px;
-}
-.section-title-label {
-    font-family: 'Instrument Serif', serif;
-    font-size: 1.1rem;
-    color: var(--text);
-}
-.regen-panel {
-    background: var(--surface2);
-    border: 1px solid var(--amber);
-    border-radius: 8px;
-    padding: 16px 20px;
-    margin: 0 0 20px;
-    animation: fadeIn 0.2s ease;
-}
-.regen-label {
-    font-size: 0.75rem;
-    color: var(--amber);
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-    font-weight: 600;
-    margin-bottom: 10px;
-}
-@keyframes fadeIn { from { opacity:0; transform:translateY(-6px); } to { opacity:1; transform:none; } }
-
-/* ── Scrollbar ── */
-::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-track { background: var(--surface); }
-::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: var(--muted); }
-</style>
-""", unsafe_allow_html=True)
+# Optional password gate for shared deployments (APP_PASSWORD in .env / secrets).
+if config.APP_PASSWORD and not st.session_state.get("authed"):
+    st.markdown("### 🔒 BlogForge")
+    pw = st.text_input("Password", type="password")
+    if pw and hmac.compare_digest(pw.encode(), config.APP_PASSWORD.encode()):
+        st.session_state["authed"] = True
+        st.rerun()
+    elif pw:
+        st.error("Wrong password.")
+    st.stop()
 
 
 # ─────────────────────────────────────────────
@@ -511,6 +67,21 @@ def safe_slug(title: str) -> str:
     return s or "blog"
 
 
+def blog_base_dir(out: Optional[Dict[str, Any]]) -> Path:
+    """Folder the current blog lives in; its images are in <folder>/images."""
+    if out and out.get("output_dir"):
+        return Path(out["output_dir"])
+    return Path(".")
+
+
+def save_blog(out: Dict[str, Any]) -> None:
+    """Write the current blog text back to its blog.md, so rewrites survive a restart.
+    Only for blogs in the outputs/ layout (never overwrite other .md files)."""
+    target = blog_base_dir(out) / config.BLOG_FILENAME
+    if out.get("final") and target.exists():
+        target.write_text(out["final"], encoding="utf-8")
+
+
 def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -518,8 +89,22 @@ def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:
         if images_dir.exists() and images_dir.is_dir():
             for p in images_dir.rglob("*"):
                 if p.is_file():
-                    z.write(p, arcname=str(p))
+                    # keep the images/ prefix so the .md's relative links work
+                    z.write(p, arcname=str(Path("images") / p.relative_to(images_dir)))
     return buf.getvalue()
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def export_file(kind: str, md_text: str, base_dir: str) -> bytes:
+    """HTML/DOCX/PDF bytes, cached per blog text so reruns don't rebuild them."""
+    base = Path(base_dir)
+    if kind == "html":
+        return export.to_html(md_text, base).encode("utf-8")
+    if kind == "docx":
+        return export.to_docx(md_text, base)
+    if kind == "pdf":
+        return export.to_pdf(md_text, base)
+    raise ValueError(kind)
 
 
 def images_zip(images_dir: Path) -> Optional[bytes]:
@@ -529,58 +114,60 @@ def images_zip(images_dir: Path) -> Optional[bytes]:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
         for p in images_dir.rglob("*"):
             if p.is_file():
-                z.write(p, arcname=str(p))
+                z.write(p, arcname=str(p.relative_to(images_dir)))
     return buf.getvalue()
 
 
 def try_stream(
     graph_app,
-    inputs: Dict[str, Any],
-    config: Optional[Dict[str, Any]] = None,
+    stream_input: Any,
+    run_config: Optional[Dict[str, Any]] = None,
+    start_state: Optional[Dict[str, Any]] = None,
 ) -> Iterator[Tuple[str, Any]]:
     """
     Stream the graph ONCE in 'updates' mode, accumulating each node's output
     into a running state dict. Yields ('updates', step) for live UI, then
-    ('final', accumulated_state).
-
-    Only falls back to a single invoke() if streaming fails BEFORE producing
-    anything (e.g. an old langgraph that can't stream). A failure mid-pipeline
-    (rate limit, schema error, etc.) is re-raised so it surfaces once — we never
-    re-run the whole graph, which would double token usage and re-hit limits.
+    ('final', accumulated_state) — or ('interrupt', value) when the run pauses
+    for outline review. stream_input is the initial state or a resume Command.
+    Errors (rate limit, schema error, ...) are raised once; never re-run.
     """
-    current: Dict[str, Any] = dict(inputs)
-    started = False
-    try:
-        for step in graph_app.stream(inputs, stream_mode="updates", config=config):
-            started = True
-            yield ("updates", step)
-            if isinstance(step, dict):
-                for node_out in step.values():
-                    if isinstance(node_out, dict):
-                        current.update(node_out)
-    except Exception:
-        if started:
-            # Already mid-run — don't double the work / re-hit the rate limit.
-            raise
-        # stream() failed before producing anything: fall back once.
-        out = graph_app.invoke(inputs, config=config)
-        yield ("final", out)
-        return
+    current: Dict[str, Any] = dict(start_state or (stream_input if isinstance(stream_input, dict) else {}))
+    for step in graph_app.stream(stream_input, stream_mode="updates", config=run_config):
+        if isinstance(step, dict) and "__interrupt__" in step:
+            yield ("interrupt", step["__interrupt__"][0].value)
+            return
+        yield ("updates", step)
+        if isinstance(step, dict):
+            for node_out in step.values():
+                if isinstance(node_out, dict):
+                    _merge_update(current, node_out)
 
-    if current.get("final"):
-        yield ("final", current)
-    else:
-        out = graph_app.invoke(inputs, config=config)
-        yield ("final", out)
+    # Never re-run the graph here: a second run would double token usage and
+    # re-hit the rate limit. If there's no final output, say so.
+    if not current.get("final"):
+        raise RuntimeError("The pipeline finished without producing a blog.")
+    yield ("final", current)
+
+
+def _merge_update(state: Dict[str, Any], update: Dict[str, Any]) -> None:
+    """Apply one node's update. 'sections' is appended (each worker sends one
+    section), mirroring the operator.add reducer in the backend State."""
+    for k, v in update.items():
+        if k == "sections" and isinstance(v, list):
+            existing = {tid for tid, _ in state.get("sections") or []}
+            state["sections"] = list(state.get("sections") or []) + [
+                s for s in v if s[0] not in existing
+            ]
+        else:
+            state[k] = v
 
 
 def extract_latest_state(current_state: Dict[str, Any], step_payload: Any) -> Dict[str, Any]:
     if isinstance(step_payload, dict):
         if len(step_payload) == 1 and isinstance(next(iter(step_payload.values())), dict):
-            inner = next(iter(step_payload.values()))
-            current_state.update(inner)
+            _merge_update(current_state, next(iter(step_payload.values())))
         else:
-            current_state.update(step_payload)
+            _merge_update(current_state, step_payload)
     return current_state
 
 
@@ -591,12 +178,14 @@ _MD_IMG_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<src>[^)]+)\)")
 _CAPTION_LINE_RE = re.compile(r"^\*(?P<cap>.+)\*$")
 
 
-def _resolve_image_path(src: str) -> Path:
-    src = src.strip().lstrip("./")
-    return Path(src).resolve()
+def _resolve_image_path(src: str, base_dir: Path) -> Path:
+    src = src.strip()
+    if src.startswith("./"):
+        src = src[2:]
+    return (base_dir / src).resolve()
 
 
-def render_markdown_with_local_images(md: str):
+def render_markdown_with_local_images(md: str, base_dir: Path = Path(".")):
     matches = list(_MD_IMG_RE.finditer(md))
     if not matches:
         st.markdown(md, unsafe_allow_html=False)
@@ -638,11 +227,11 @@ def render_markdown_with_local_images(md: str):
                     parts[i + 1] = ("md", rest)
 
         if src.startswith("http://") or src.startswith("https://"):
-            st.image(src, caption=caption or (alt or None), use_container_width=True)
+            st.image(src, caption=caption or (alt or None), width="stretch")
         else:
-            img_path = _resolve_image_path(src)
+            img_path = _resolve_image_path(src, base_dir)
             if img_path.exists():
-                st.image(str(img_path), caption=caption or (alt or None), use_container_width=True)
+                st.image(str(img_path), caption=caption or (alt or None), width="stretch")
             else:
                 st.warning(f"Image not found: `{src}`")
         i += 1
@@ -652,14 +241,56 @@ def render_markdown_with_local_images(md: str):
 # Past blogs helpers
 # ─────────────────────────────────────────────
 def list_past_blogs() -> List[Path]:
-    cwd = Path(".")
-    files = [p for p in cwd.glob("*.md") if p.is_file()]
+    # New layout: outputs/<slug>-<timestamp>/blog.md
+    files = [p for p in config.OUTPUT_DIR.glob(f"*/{config.BLOG_FILENAME}") if p.is_file()]
+    # Older blogs were saved as <slug>.md in the project root.
+    files += [
+        p for p in config.PROJECT_ROOT.glob("*.md")
+        if p.is_file() and p.name.lower() not in {"readme.md", "claude.md"}
+    ]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files
 
 
 def read_md_file(p: Path) -> str:
     return p.read_text(encoding="utf-8", errors="replace")
+
+
+def basic_metadata(md_text: str) -> Dict[str, Any]:
+    return {
+        "word_count": _count_words_approx(md_text),
+        "reading_time_minutes": _reading_time(md_text),
+        "section_count": len([l for l in md_text.splitlines() if l.startswith("## ")]),
+        "has_code": "```" in md_text,
+        "has_images": "![" in md_text,
+    }
+
+
+def out_from_history(blog: Dict[str, Any]) -> Dict[str, Any]:
+    """Rebuild the page state of a saved blog, including its plan and sources."""
+    md_text = blog["final"]
+    metadata = {**(blog.get("metadata") or {}), **basic_metadata(md_text)}
+    metadata.setdefault("generated_at", blog["created_at"][:10])
+    return {
+        "plan": blog.get("plan"),
+        "evidence": blog.get("evidence") or [],
+        "image_specs": [],
+        "final": md_text,
+        "output_dir": blog["output_dir"],
+        "topic": blog.get("topic") or "",
+        "mode": blog.get("mode") or "",
+        "metadata": metadata,
+        "history_id": blog["id"],
+    }
+
+
+def record_change(out: Dict[str, Any], kind: str, **info: Any) -> None:
+    """Save a rewrite/restore as a new version (if the blog is tracked)."""
+    if out.get("history_id"):
+        try:
+            history.add_version(out["history_id"], out["final"], kind, **info)
+        except Exception as e:
+            st.warning(f"Could not save this version to history: {e}")
 
 
 def extract_title_from_md(md: str, fallback: str) -> str:
@@ -681,11 +312,12 @@ def _reading_time(text: str) -> int:
 # ─────────────────────────────────────────────
 # Pipeline node labels
 # ─────────────────────────────────────────────
-PIPELINE_STEPS = ["router", "research", "orchestrator", "worker", "reducer"]
+PIPELINE_STEPS = ["router", "research", "orchestrator", "review_plan", "worker", "reducer"]
 STEP_LABELS = {
     "router":       "🔀 Router",
     "research":     "🔎 Research",
     "orchestrator": "🧩 Plan",
+    "review_plan":  "✋ Review",
     "worker":       "✍️ Write",
     "reducer":      "🖼️ Assemble",
 }
@@ -741,6 +373,8 @@ if "active_node" not in st.session_state:
 # Section rewrite state
 if "regen_open" not in st.session_state:
     st.session_state["regen_open"] = None   # task_id of the open rewrite panel
+if "pending" not in st.session_state:
+    st.session_state["pending"] = None      # a run paused for outline review
 if "regen_history" not in st.session_state:
     st.session_state["regen_history"] = {}  # task_id → list of (label, md) versions
 
@@ -765,59 +399,76 @@ with st.sidebar:
     )
     as_of = st.date_input("As-of date", value=date.today(), help="Research will be anchored to this date.")
 
-    run_btn = st.button("🚀 Generate Blog", type="primary", use_container_width=True)
+    with st.expander("⚙️ Style & length"):
+        tone = st.selectbox("Tone", preferences.TONES)
+        audience = st.text_input("Audience", placeholder="e.g. backend engineers new to databases")
+        length = st.radio("Length", list(preferences.LENGTHS), index=1, horizontal=True)
+        style_sample = st.text_area(
+            "Match my writing style (optional)",
+            placeholder="Paste a few paragraphs you wrote. The writers copy the voice, not the content.",
+            height=100,
+        )
+    review_outline = st.checkbox("Review the outline before writing", value=True,
+                                 help="Pause after planning so you can edit, add or remove sections.")
+
+    run_btn = st.button("🚀 Generate Blog", type="primary", width="stretch")
+    _missing = config.missing_keys()
+    if _missing:
+        st.warning(f"Missing API key(s): {', '.join(_missing)}. Add them to .env "
+                   "(or the host's secrets) before generating.")
 
     # ── Past blogs ──
     st.divider()
     st.markdown("**📂 Past Blogs**")
 
-    past_files = list_past_blogs()
-    if not past_files:
-        st.caption("No saved blogs yet. Generated blogs are saved as .md files in the working directory.")
-        selected_md_file = None
+    hist_query = st.text_input("Search past blogs", key="hist_q", placeholder="🔎 Search titles and topics",
+                               label_visibility="collapsed")
+    try:
+        history.sync_outputs()  # picks up blogs generated before history existed
+        past_rows = history.list_blogs(hist_query, limit=40)
+    except Exception as e:  # a broken history DB must not break the app
+        past_rows = []
+        st.caption(f"History unavailable: {e}")
+    # Older single-file blogs (<slug>.md in the project root) are not tracked.
+    legacy_files = [p for p in list_past_blogs() if p.parent == config.PROJECT_ROOT]
+    if hist_query.strip():
+        legacy_files = [p for p in legacy_files if hist_query.strip().lower() in p.stem.lower()]
+
+    options: List[str] = []
+    pick: Dict[str, Tuple[str, Any]] = {}
+    for r in past_rows:
+        title = r["title"] or Path(r["output_dir"]).name
+        label = f"{title[:38]}{'…' if len(title) > 38 else ''} · {r['updated_at'][5:10]}"
+        if label in pick:
+            label = f"{label} #{r['id']}"
+        options.append(label)
+        pick[label] = ("db", r)
+    for p in legacy_files[:20]:
+        label = f"{p.stem[:38]} · file"
+        options.append(label)
+        pick[label] = ("file", p)
+
+    if not options:
+        st.caption("No saved blogs yet. Each generated blog is saved in outputs/ and listed here.")
     else:
-        options: List[str] = []
-        file_by_label: Dict[str, Path] = {}
-        for p in past_files[:40]:
-            try:
-                md_text = read_md_file(p)
-                title = extract_title_from_md(md_text, p.stem)
-                wc = _count_words_approx(md_text)
-                rt = _reading_time(md_text)
-                label = f"{title[:42]}{'…' if len(title) > 42 else ''}"
-            except Exception:
-                label = p.stem
-            options.append(label)
-            file_by_label[label] = p
-
-        selected_label = st.radio(
-            "Select blog",
-            options=options,
-            index=0,
-            label_visibility="collapsed",
-        )
-        selected_md_file = file_by_label.get(selected_label)
-
-        col_load, col_del = st.columns([2, 1])
-        with col_load:
-            if st.button("📂 Load", use_container_width=True):
-                if selected_md_file:
-                    md_text = read_md_file(selected_md_file)
-                    st.session_state["last_out"] = {
-                        "plan": None,
-                        "evidence": [],
-                        "image_specs": [],
-                        "final": md_text,
-                        "metadata": {
-                            "word_count": _count_words_approx(md_text),
-                            "reading_time_minutes": _reading_time(md_text),
-                            "section_count": len([l for l in md_text.splitlines() if l.startswith("## ")]),
-                            "has_code": "```" in md_text,
-                            "has_images": "![" in md_text,
-                            "generated_at": selected_md_file.stat().st_mtime,
-                        },
-                    }
-                    st.rerun()
+        selected_label = st.radio("Select blog", options=options, index=0, label_visibility="collapsed")
+        source, item = pick[selected_label]
+        if source == "db":
+            st.caption(
+                f"{item['word_count'] or 0:,} words · {item['versions']} version(s)"
+                + (f" · {item['mode'].replace('_', ' ')}" if item.get("mode") else "")
+            )
+        if st.button("📂 Load", width="stretch"):
+            if source == "db":
+                st.session_state["last_out"] = out_from_history(history.get_blog(item["id"]))
+            else:
+                md_text = read_md_file(item)
+                st.session_state["last_out"] = {
+                    "plan": None, "evidence": [], "image_specs": [], "final": md_text,
+                    "output_dir": str(item.parent), "metadata": basic_metadata(md_text),
+                }
+            st.session_state["regen_open"] = None
+            st.rerun()
 
 
 # ─────────────────────────────────────────────
@@ -832,12 +483,101 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
-# Run graph
+# Run graph (new run, or resume after outline review)
 # ─────────────────────────────────────────────
 logs: List[str] = []
 
 def log(msg: str):
     logs.append(msg)
+
+
+def run_graph(stream_input: Any, run_config: Dict[str, Any], start_state: Dict[str, Any]) -> None:
+    """Stream one leg of the pipeline with live progress. Ends with st.rerun():
+    either the finished blog, or a pause for outline review."""
+    progress_container = st.container()
+    with progress_container:
+        pipeline_placeholder = st.empty()
+        status_placeholder = st.empty()
+        detail_placeholder = st.empty()
+
+    current_state: Dict[str, Any] = dict(start_state)
+    last_node = None
+    done_nodes: set = set(st.session_state.get("done_nodes") or set())
+
+    def _render_live(active: Optional[str], done: set, state: dict):
+        with pipeline_placeholder.container():
+            render_pipeline(active, done)
+        with detail_placeholder.container():
+            cols = st.columns(4)
+            cols[0].metric("Mode", state.get("mode") or "—")
+            cols[1].metric("Queries", len(state.get("queries") or []))
+            cols[2].metric("Evidence", len(state.get("evidence") or []))
+            sections_done = len(state.get("sections") or [])
+            plan_val = state.get("plan")
+            if hasattr(plan_val, "tasks"):
+                total_tasks = len(plan_val.tasks)
+            elif isinstance(plan_val, dict):
+                total_tasks = len(plan_val.get("tasks", []))
+            else:
+                total_tasks = 0
+            cols[3].metric("Sections", f"{sections_done}/{total_tasks}" if total_tasks else sections_done)
+
+    _render_live(None, done_nodes, current_state)
+
+    try:
+        for kind, payload in try_stream(app, stream_input, run_config=run_config, start_state=current_state):
+            if kind == "updates":
+                node_name = None
+                if isinstance(payload, dict) and len(payload) == 1 and isinstance(next(iter(payload.values())), dict):
+                    node_name = next(iter(payload.keys()))
+
+                if node_name and node_name != last_node:
+                    if last_node and last_node in PIPELINE_STEPS:
+                        done_nodes.add(last_node)
+                    last_node = node_name
+                    step_label = STEP_LABELS.get(node_name, node_name)
+                    status_placeholder.info(f"Running **{step_label}**…")
+
+                current_state = extract_latest_state(current_state, payload)
+                _render_live(node_name, done_nodes, current_state)
+                log(f"[{kind}:{node_name}] {json.dumps(payload, default=str)[:800]}")
+
+            elif kind == "interrupt":
+                # paused for outline review: keep what we have and show the editor
+                done_nodes.add("orchestrator")
+                st.session_state["done_nodes"] = done_nodes
+                st.session_state["pending"] = {
+                    "run_config": run_config,
+                    "state": current_state,
+                    "plan": payload["plan"],
+                }
+                log("[interrupt] waiting for outline approval")
+
+            elif kind == "final":
+                try:
+                    payload["history_id"] = history.record_blog(payload)
+                except Exception as e:
+                    log(f"[history] could not save: {e}")
+                st.session_state["last_out"] = payload
+                st.session_state["pending"] = None
+                st.session_state["done_nodes"] = set()
+                for s in PIPELINE_STEPS:
+                    done_nodes.add(s)
+                _render_live(None, done_nodes, current_state)
+                status_placeholder.success("✅ Blog generated successfully!")
+                detail_placeholder.empty()
+                log("[final] Done")
+    except Exception as e:
+        st.session_state["logs"].extend(logs)
+        status_placeholder.error(f"Generation failed: {e}")
+        st.exception(e)
+        st.stop()
+
+    st.session_state["logs"].extend(logs)
+    st.rerun()
+
+
+resume_payload = st.session_state.pop("resume_payload", None)
 
 if run_btn:
     if not topic.strip():
@@ -848,6 +588,7 @@ if run_btn:
     st.session_state["logs"] = []
     st.session_state["done_nodes"] = set()
     st.session_state["active_node"] = None
+    st.session_state["pending"] = None
 
     inputs: Dict[str, Any] = {
         "topic": topic.strip(),
@@ -864,72 +605,80 @@ if run_btn:
         "image_specs": [],
         "final": "",
         "metadata": None,
+        "output_dir": "",
+        "preferences": {"tone": tone, "audience": audience, "length": length, "style_sample": style_sample},
+        "review_outline": review_outline,
     }
 
-    # Throttle parallel workers so Groq's TPM limit isn't blown by the fanout.
-    run_config: Dict[str, Any] = {"max_concurrency": MAX_CONCURRENCY}
+    run_config: Dict[str, Any] = {
+        # Throttle parallel workers so the provider's TPM limit isn't blown by the fanout.
+        "max_concurrency": MAX_CONCURRENCY,
+        # the checkpoint id of this run (needed to resume after outline review)
+        "configurable": {"thread_id": f"ui-{uuid.uuid4()}"},
+        # shown in LangSmith when tracing is enabled (LANGSMITH_TRACING=true)
+        "run_name": "blogforge",
+        "tags": ["blogforge", "ui"],
+        "metadata": {"topic": topic.strip()[:200], "as_of": as_of.isoformat()},
+    }
+    run_graph(inputs, run_config, inputs)
 
-    # ── Live progress area ──
-    progress_container = st.container()
-    with progress_container:
-        pipeline_placeholder = st.empty()
-        status_placeholder = st.empty()
-        detail_placeholder = st.empty()
+elif resume_payload is not None and st.session_state.get("pending"):
+    pending = st.session_state["pending"]
+    run_graph(Command(resume=resume_payload), pending["run_config"], pending["state"])
 
-    current_state: Dict[str, Any] = {}
-    last_node = None
-    done_nodes: set = set()
 
-    def _render_live(active: str, done: set, state: dict):
-        with pipeline_placeholder.container():
-            render_pipeline(active, done)
-        with detail_placeholder.container():
-            cols = st.columns(4)
-            cols[0].metric("Mode", state.get("mode") or "—")
-            cols[1].metric("Queries", len(state.get("queries") or []))
-            cols[2].metric("Evidence", len(state.get("evidence") or []))
-            sections_done = len(state.get("sections") or [])
-            total_tasks = len((state.get("plan") or {}).get("tasks", [])) if isinstance(state.get("plan"), dict) else 0
-            cols[3].metric("Sections", f"{sections_done}/{total_tasks}" if total_tasks else sections_done)
+# ─────────────────────────────────────────────
+# Outline review (human-in-the-loop)
+# ─────────────────────────────────────────────
+pending = st.session_state.get("pending")
+if pending:
+    plan_p = pending["plan"]
+    tasks_p = plan_p.get("tasks", [])
+    n_ev = len(pending["state"].get("evidence") or [])
+    st.markdown("### 🧩 Review the outline")
+    st.caption(
+        f"The run is paused before writing. Edit titles, goals and lengths; delete a row to drop a section; "
+        f"add a row for a new one. {n_ev} source(s) were found."
+    )
+    render_pipeline("review_plan", st.session_state.get("done_nodes") or set())
 
-    _render_live(None, done_nodes, current_state)
+    new_title = st.text_input("Blog title", value=plan_p.get("blog_title", ""))
+    by_id = {t["id"]: t for t in tasks_p}
+    table = pd.DataFrame(
+        [{"id": t["id"], "title": t["title"], "goal": t["goal"], "target_words": t["target_words"]} for t in tasks_p]
+    )
+    edited = st.data_editor(
+        table,
+        num_rows="dynamic",
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "id": st.column_config.NumberColumn("#", disabled=True, width="small"),
+            "title": st.column_config.TextColumn("Section title", width="medium", required=True),
+            "goal": st.column_config.TextColumn("What it should cover", width="large"),
+            "target_words": st.column_config.NumberColumn("Words", min_value=80, max_value=900, step=10, width="small"),
+        },
+        key=f"outline_{pending['run_config']['configurable']['thread_id']}",
+    )
 
-    try:
-        for kind, payload in try_stream(app, inputs, config=run_config):
-            if kind in ("updates", "values"):
-                node_name = None
-                if isinstance(payload, dict) and len(payload) == 1 and isinstance(next(iter(payload.values())), dict):
-                    node_name = next(iter(payload.keys()))
-
-                if node_name and node_name != last_node:
-                    if last_node and last_node in PIPELINE_STEPS:
-                        done_nodes.add(last_node)
-                    last_node = node_name
-                    step_label = STEP_LABELS.get(node_name, node_name)
-                    status_placeholder.info(f"Running **{step_label}**…")
-
-                current_state = extract_latest_state(current_state, payload)
-                _render_live(node_name, done_nodes, current_state)
-                log(f"[{kind}:{node_name}] {json.dumps(payload, default=str)[:800]}")
-
-            elif kind == "final":
-                out = payload
-                st.session_state["last_out"] = out
-                st.session_state["logs"].extend(logs)
-                for s in PIPELINE_STEPS:
-                    done_nodes.add(s)
-                _render_live(None, done_nodes, current_state)
-                status_placeholder.success("✅ Blog generated successfully!")
-                detail_placeholder.empty()
-                log("[final] Done")
-    except Exception as e:
-        st.session_state["logs"].extend(logs)
-        status_placeholder.error(f"Generation failed: {e}")
-        st.exception(e)
-        st.stop()
-
-    st.session_state["logs"].extend(logs)
-    st.rerun()
+    c1, c2, _ = st.columns([1.2, 1, 3])
+    if c1.button("✅ Approve & write", type="primary", width="stretch"):
+        rows = edited.to_dict("records")
+        new_tasks = []
+        for r in rows:
+            orig = by_id.get(int(r["id"])) if pd.notna(r.get("id")) else None
+            new_tasks.append({
+                **(orig or {}),
+                "title": str(r.get("title") or "").strip(),
+                "goal": str(r.get("goal") or "").strip() if pd.notna(r.get("goal")) else "",
+                "target_words": int(r["target_words"]) if pd.notna(r.get("target_words")) else 300,
+            })
+        st.session_state["resume_payload"] = {"plan": {**plan_p, "blog_title": new_title, "tasks": new_tasks}}
+        st.rerun()
+    if c2.button("✕ Discard", width="stretch"):
+        st.session_state["pending"] = None
+        st.rerun()
+    st.stop()
 
 
 # ─────────────────────────────────────────────
@@ -964,6 +713,11 @@ word_count    = metadata.get("word_count") or _count_words_approx(final_md)
 reading_time  = metadata.get("reading_time_minutes") or _reading_time(final_md)
 section_count = metadata.get("section_count") or len([l for l in final_md.splitlines() if l.startswith("## ")])
 evidence_count = len(out.get("evidence") or [])
+sources_cited = metadata.get("sources_cited")
+facts_fixed = (metadata.get("facts_fixed") or 0) + (metadata.get("facts_removed") or 0)
+q1, q2 = metadata.get("critic_score_first") or 0, metadata.get("critic_score_final") or 0
+quality_label = (f"{q1:g}→{q2:g}" if q2 != q1 else f"{q2:g}") if q2 else "—"
+sources_label = f"{sources_cited}/{evidence_count}" if sources_cited is not None and evidence_count else str(evidence_count)
 has_code = metadata.get("has_code", "```" in final_md)
 has_images = metadata.get("has_images", "![" in final_md)
 
@@ -974,7 +728,9 @@ st.markdown(f"""
   <div class="stat-card"><div class="stat-val">{word_count:,}</div><div class="stat-lbl">Words</div></div>
   <div class="stat-card"><div class="stat-val">{reading_time}</div><div class="stat-lbl">Min read</div></div>
   <div class="stat-card"><div class="stat-val">{section_count}</div><div class="stat-lbl">Sections</div></div>
-  <div class="stat-card"><div class="stat-val">{evidence_count}</div><div class="stat-lbl">Sources</div></div>
+  <div class="stat-card"><div class="stat-val">{sources_label}</div><div class="stat-lbl">Sources cited</div></div>
+  <div class="stat-card"><div class="stat-val">{facts_fixed}</div><div class="stat-lbl">Facts fixed</div></div>
+  <div class="stat-card"><div class="stat-val">{quality_label}</div><div class="stat-lbl">Quality (critic)</div></div>
   <div class="stat-card"><div class="stat-val">{"✓" if has_code else "—"}</div><div class="stat-lbl">Code</div></div>
   <div class="stat-card"><div class="stat-val">{"✓" if has_images else "—"}</div><div class="stat-lbl">Images</div></div>
 </div>
@@ -983,12 +739,13 @@ st.markdown(f"""
 # ─────────────────────────────────────────────
 # Tabs
 # ─────────────────────────────────────────────
-tab_preview, tab_plan, tab_evidence, tab_images, tab_export, tab_logs = st.tabs([
+tab_preview, tab_plan, tab_evidence, tab_images, tab_export, tab_history, tab_logs = st.tabs([
     "📝 Preview",
     "🧩 Plan",
     "🔎 Evidence",
-    "🖼️ Images",
+    "🖼️ Visuals",
     "📦 Export",
+    "🕘 History",
     "🧾 Logs",
 ])
 
@@ -1065,11 +822,16 @@ with tab_preview:
 
             if is_intro:
                 st.markdown('<div class="preview-wrap">', unsafe_allow_html=True)
-                render_markdown_with_local_images(sec["full"])
+                render_markdown_with_local_images(sec["full"], blog_base_dir(out))
                 st.markdown('</div>', unsafe_allow_html=True)
                 continue
 
             heading_text = heading.lstrip("#").strip()
+            if heading_text.lower() == "references":
+                st.markdown('<div class="preview-wrap">', unsafe_allow_html=True)
+                render_markdown_with_local_images(sec["full"], blog_base_dir(out))
+                st.markdown('</div>', unsafe_allow_html=True)
+                continue
             task_match = find_task_for_heading(heading_text, tasks)
             task_id = task_match["id"] if task_match else f"sec_{idx}"
 
@@ -1107,17 +869,21 @@ with tab_preview:
                         "🔁 Regenerate Section",
                         key=f"run_regen_{idx}_{task_id}",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 with col_cancel:
-                    if st.button("✕ Cancel", key=f"cancel_{idx}_{task_id}", use_container_width=True):
+                    if st.button("✕ Cancel", key=f"cancel_{idx}_{task_id}", width="stretch"):
                         st.session_state["regen_open"] = None
                         st.rerun()
 
-                history = st.session_state["regen_history"].get(str(task_id), [])
+                hid = out.get("history_id")
+                if hid:
+                    history_list = history.section_history(hid, str(task_id))
+                else:
+                    history_list = st.session_state["regen_history"].get(str(task_id), [])
                 with col_hist:
-                    if history:
-                        hist_labels = [h["label"] for h in history]
+                    if history_list:
+                        hist_labels = [h["label"] for h in history_list]
                         selected_version = st.selectbox(
                             "Restore version",
                             options=["— current —"] + hist_labels,
@@ -1125,10 +891,10 @@ with tab_preview:
                             label_visibility="collapsed",
                         )
                         if selected_version != "— current —" and st.button(
-                            "⏪ Restore", key=f"restore_{idx}_{task_id}", use_container_width=True
+                            "⏪ Restore", key=f"restore_{idx}_{task_id}", width="stretch"
                         ):
                             restore_md = next(
-                                (h["md"] for h in history if h["label"] == selected_version), None
+                                (h["md"] for h in history_list if h["label"] == selected_version), None
                             )
                             if restore_md:
                                 updated_sections[idx] = {
@@ -1140,6 +906,9 @@ with tab_preview:
                                 new_final = reassemble_sections(updated_sections)
                                 out_copy = dict(st.session_state["last_out"])
                                 out_copy["final"] = new_final
+                                save_blog(out_copy)
+                                record_change(out_copy, "restore", section_key=str(task_id),
+                                              section=f"{heading_text} ({selected_version})")
                                 st.session_state["last_out"] = out_copy
                                 st.session_state["regen_open"] = None
                                 st.rerun()
@@ -1149,10 +918,11 @@ with tab_preview:
                 if run_regen:
                     with st.spinner(f"Rewriting *{heading_text}*…"):
                         try:
-                            old_label = f"v{len(history) + 1} · original" if not history else f"v{len(history) + 1}"
-                            hist_entry = {"label": old_label, "md": sec["body"]}
-                            history_updated = history + [hist_entry]
-                            st.session_state["regen_history"][str(task_id)] = history_updated
+                            if not hid:  # untracked blog: keep versions for this session only
+                                old_label = f"v{len(history_list) + 1} · original" if not history_list else f"v{len(history_list) + 1}"
+                                st.session_state["regen_history"][str(task_id)] = history_list + [
+                                    {"label": old_label, "md": sec["body"]}
+                                ]
 
                             ev_list = []
                             for e in evidence_raw:
@@ -1217,6 +987,9 @@ with tab_preview:
                                 out_copy["metadata"]["word_count"] = wc
                                 out_copy["metadata"]["reading_time_minutes"] = max(1, round(wc / 200))
                             out_copy["sections_rewritten"] = out_copy.get("sections_rewritten", 0) + 1
+                            save_blog(out_copy)
+                            record_change(out_copy, "rewrite", section_key=str(task_id), section=heading_text,
+                                          instructions=instructions or None, before=sec["body"])
                             st.session_state["last_out"] = out_copy
                             st.session_state["regen_open"] = None
                             st.rerun()
@@ -1225,10 +998,13 @@ with tab_preview:
                             st.error(f"Regeneration failed: {e}")
 
             st.markdown('<div class="preview-wrap" style="border-top:none;border-radius:0 0 10px 10px;padding-top:12px;">', unsafe_allow_html=True)
-            render_markdown_with_local_images(sec["full"])
+            render_markdown_with_local_images(sec["full"], blog_base_dir(out))
             st.markdown('</div>', unsafe_allow_html=True)
 
-        total_rewrites = sum(len(v) for v in st.session_state["regen_history"].values())
+        if out.get("history_id"):
+            total_rewrites = sum(1 for v in history.versions(out["history_id"]) if v["kind"] == "rewrite")
+        else:
+            total_rewrites = sum(len(v) for v in st.session_state["regen_history"].values())
         if total_rewrites:
             st.markdown(
                 f'<div style="margin-top:20px;padding:10px 16px;background:var(--surface);'
@@ -1306,6 +1082,8 @@ with tab_evidence:
             if hasattr(e, "model_dump"):
                 e = e.model_dump()
             title    = e.get("title") or "Untitled"
+            if e.get("id") is not None:
+                title = f"[{e['id']}] {title}"
             url      = e.get("url") or ""
             pub      = e.get("published_at") or ""
             source   = e.get("source") or ""
@@ -1324,47 +1102,57 @@ with tab_evidence:
             </div>
             """, unsafe_allow_html=True)
 
-# ────────── IMAGES ──────────
+# ────────── VISUALS ──────────
 with tab_images:
     specs = out.get("image_specs") or []
-    images_dir = Path("images")
+    images_dir = blog_base_dir(out) / "images"
+    image_files = sorted(p for p in images_dir.glob("*.png")) if images_dir.exists() else []
 
-    if not specs and not images_dir.exists():
-        st.info("No images were generated for this blog.")
+    if not specs and not image_files:
+        st.info("No visuals for this blog. Diagrams are added only where they help explain something.")
+    elif specs:
+        ok = sum(1 for s in specs if s.get("status") == "ok")
+        st.markdown(f"**{ok} of {len(specs)} planned visual(s) added**")
+        kind_label = {"diagram": "🧭 Diagram (Mermaid)", "chart": "📊 Chart (from source data)", "cover": "🎨 Cover"}
+        for spec in specs:
+            status = spec.get("status", "")
+            badge = '<span class="badge badge-green">added</span>' if status == "ok" else \
+                f'<span class="badge badge-muted">{status or "planned"}</span>'
+            st.markdown(f"""
+            <div class="evidence-card">
+                <div class="ev-title">{kind_label.get(spec.get('kind'), spec.get('kind', ''))} · {spec.get('title', '')}</div>
+                <div class="ev-meta">{badge}</div>
+                <div class="ev-snippet">{spec.get('caption') or spec.get('description', '')}</div>
+            </div>
+            """, unsafe_allow_html=True)
+            png = images_dir / spec.get("filename", "")
+            if status == "ok" and spec.get("filename") and png.exists():
+                st.image(str(png), width="stretch")
+            if spec.get("code"):
+                with st.expander("Mermaid source (edit it at mermaid.live)"):
+                    st.code(spec["code"], language="text")
+            if spec.get("data"):
+                with st.expander("Chart data"):
+                    st.json(spec["data"])
     else:
-        if specs:
-            st.markdown(f"**{len(specs)} image(s) planned**")
-            for spec in specs:
-                st.markdown(f"""
-                <div class="evidence-card">
-                    <div class="ev-title">{spec.get('placeholder','')} · {spec.get('filename','')}</div>
-                    <div class="ev-meta">
-                        <span class="badge badge-muted">alt: {spec.get('alt','')}</span>
-                        <span class="badge badge-muted">size: {spec.get('size','')}</span>
-                        <span class="badge badge-muted">quality: {spec.get('quality','')}</span>
-                    </div>
-                    <div class="ev-snippet">{spec.get('caption','')}</div>
-                </div>
-                """, unsafe_allow_html=True)
+        # a blog loaded from disk: no specs, just show the files
+        cols = st.columns(min(len(image_files), 3))
+        for i, p in enumerate(image_files):
+            with cols[i % 3]:
+                st.image(str(p), caption=p.name, width="stretch")
+            src = p.with_suffix(".mmd")
+            if src.exists():
+                with cols[i % 3].expander("Mermaid source"):
+                    st.code(src.read_text(encoding="utf-8"), language="text")
 
-        if images_dir.exists():
-            files = [p for p in images_dir.iterdir() if p.is_file()]
-            if files:
-                st.markdown("---")
-                st.markdown(f"**{len(files)} image file(s) saved**")
-                cols = st.columns(min(len(files), 3))
-                for i, p in enumerate(sorted(files)):
-                    with cols[i % 3]:
-                        st.image(str(p), caption=p.name, use_container_width=True)
-
-                z = images_zip(images_dir)
-                if z:
-                    st.download_button(
-                        "⬇️ Download Images (.zip)",
-                        data=z,
-                        file_name="images.zip",
-                        mime="application/zip",
-                    )
+    z = images_zip(images_dir) if image_files else None
+    if z:
+        st.download_button(
+            "⬇️ Download visuals (.zip)",
+            data=z,
+            file_name="visuals.zip",
+            mime="application/zip",
+        )
 
 # ────────── EXPORT ──────────
 with tab_export:
@@ -1377,25 +1165,133 @@ with tab_export:
         md_filename = f"{safe_slug(blog_title)}.md"
 
         st.markdown("### Download Options")
+        slug = safe_slug(blog_title)
+        base_dir = str(blog_base_dir(out).resolve())
 
-        col1, col2 = st.columns(2)
+        col1, col2, col3 = st.columns(3)
         with col1:
             st.download_button(
                 "⬇️ Markdown (.md)",
                 data=final_md.encode("utf-8"),
                 file_name=md_filename,
                 mime="text/markdown",
-                use_container_width=True,
+                width="stretch",
             )
         with col2:
-            bundle = bundle_zip(final_md, md_filename, Path("images"))
+            bundle = bundle_zip(final_md, md_filename, blog_base_dir(out) / "images")
             st.download_button(
                 "📦 Full Bundle (.zip)",
                 data=bundle,
-                file_name=f"{safe_slug(blog_title)}_bundle.zip",
+                file_name=f"{slug}_bundle.zip",
                 mime="application/zip",
-                use_container_width=True,
+                width="stretch",
             )
+        with col3:
+            st.download_button(
+                "🌐 Web page (.html)",
+                data=export_file("html", final_md, base_dir),
+                file_name=f"{slug}.html",
+                mime="text/html",
+                width="stretch",
+                help="One self-contained file: images are embedded.",
+            )
+
+        col4, col5, col6 = st.columns(3)
+        with col4:
+            try:
+                docx_bytes = export_file("docx", final_md, base_dir)
+                st.download_button(
+                    "📝 Word (.docx)",
+                    data=docx_bytes,
+                    file_name=f"{slug}.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    width="stretch",
+                )
+            except Exception as e:
+                st.warning(f"Word export failed: {e}")
+        with col5:
+            try:
+                pdf_bytes = export_file("pdf", final_md, base_dir)
+                st.download_button(
+                    "📄 PDF (.pdf)",
+                    data=pdf_bytes,
+                    file_name=f"{slug}.pdf",
+                    mime="application/pdf",
+                    width="stretch",
+                )
+            except Exception as e:
+                st.warning(f"PDF export failed: {e}")
+        with col6:
+            flavor = st.selectbox(
+                "Static site", ["Hugo", "Jekyll"], key="fm_flavor", label_visibility="collapsed"
+            )
+            fm_md = export.front_matter(
+                final_md, flavor=flavor.lower(),
+                tags=publish.suggested_tags(plan_dict, final_md),
+            )
+            st.download_button(
+                f"🧾 {flavor} post (.md)",
+                data=fm_md.encode("utf-8"),
+                file_name=(f"{date.today().isoformat()}-{slug}.md" if flavor == "Jekyll" else f"{slug}.md"),
+                mime="text/markdown",
+                width="stretch",
+                help="Markdown with YAML front matter (title, date, description, tags, draft).",
+            )
+
+        # ── Publish ──
+        st.markdown("### Publish")
+        with st.expander("🚀 Send to Dev.to or Hashnode", expanded=False):
+            platform = st.radio("Platform", ["Dev.to", "Hashnode"], horizontal=True, key="pub_platform")
+            default_tags = ", ".join(publish.suggested_tags(plan_dict, final_md))
+            tags_text = st.text_input(
+                "Tags (comma separated)", value=default_tags, key="pub_tags",
+                help="Dev.to keeps the first 4, letters and digits only.",
+            )
+            if platform == "Dev.to":
+                key = st.text_input(
+                    "Dev.to API key", type="password", key="pub_devto_key",
+                    placeholder="Using DEVTO_API_KEY from .env" if config.DEVTO_API_KEY else "dev.to → Settings → Extensions",
+                ) or config.DEVTO_API_KEY
+            else:
+                key = st.text_input(
+                    "Hashnode token", type="password", key="pub_hn_key",
+                    placeholder="Using HASHNODE_TOKEN from .env" if config.HASHNODE_TOKEN else "hashnode.com → Settings → Developer",
+                ) or config.HASHNODE_TOKEN
+                pub_id = st.text_input(
+                    "Publication id", value=config.HASHNODE_PUBLICATION_ID, key="pub_hn_pub",
+                )
+            go_live = st.checkbox(
+                "Publish publicly now (otherwise a private draft)", value=False, key="pub_live",
+            )
+
+            web = publish.prepare_for_web(final_md, blog_base_dir(out))
+            if web.relinked:
+                st.caption(f"Images re-linked to public URLs: {', '.join(web.relinked)}")
+            if web.dropped:
+                st.warning(
+                    "These local images have no public URL and will be left out: "
+                    f"{', '.join(web.dropped)}. Set PUBLIC_IMAGE_BASE_URL in .env to keep them."
+                )
+
+            label = ("🚀 Publish now" if go_live else "💾 Create draft") + f" on {platform}"
+            if st.button(label, type="primary", key="pub_go", disabled=not key):
+                try:
+                    with st.spinner(f"Sending to {platform}…"):
+                        tags = publish.split_tags(tags_text)
+                        if platform == "Dev.to":
+                            res = publish.publish_devto(
+                                key, publish.devto_payload(web.markdown, tags=tags, published=go_live)
+                            )
+                        else:
+                            res = publish.publish_hashnode(
+                                key, pub_id, web.markdown, tags=tags, draft=not go_live
+                            )
+                    where = res.get("url") or f"your {platform} dashboard (id {res.get('id')})"
+                    state_word = "Published" if res.get("published") else "Draft saved"
+                    st.success(f"{state_word}: {where}")
+                    log(f"📤 {state_word} on {platform}: {where}")
+                except publish.PublishError as e:
+                    st.error(str(e))
 
         st.markdown("### Copy Raw Markdown")
         st.code(final_md, language="markdown")
@@ -1427,6 +1323,59 @@ with tab_export:
             st.markdown("**Constraints applied:**")
             for c in constraints:
                 st.markdown(f"- {c}")
+
+# ────────── HISTORY ──────────
+with tab_history:
+    hid = out.get("history_id")
+    if not hid:
+        st.info("This blog is not tracked in the history database (older single-file blogs are not).")
+    else:
+        vers = history.versions(hid)
+        st.markdown(f"**{len(vers)} saved version(s)** · stored in `{config.HISTORY_DB.name}`")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "#": i + 1,
+                    "When": v["created_at"].replace("T", " "),
+                    "Change": v["kind"],
+                    "Section": v["section"] or "—",
+                    "Instructions": v["instructions"] or "",
+                    "Words": v["word_count"],
+                }
+                for i, v in enumerate(vers)
+            ]),
+            hide_index=True,
+            width="stretch",
+        )
+        if vers:
+            labels = {
+                v["id"]: f"#{i + 1} · {v['kind']} · {v['created_at'].replace('T', ' ')}"
+                + (f" · {v['section']}" if v["section"] else "")
+                for i, v in enumerate(vers)
+            }
+            choice = st.selectbox(
+                "Compare a version with the current text",
+                options=[v["id"] for v in reversed(vers)],
+                format_func=labels.get,
+                key="hist_version",
+            )
+            old_text = history.version_text(choice)
+            changes = history.diff(old_text, final_md)
+            if not changes:
+                st.success("This version is identical to the current text.")
+            else:
+                added = sum(1 for l in changes.splitlines() if l.startswith("+") and not l.startswith("+++"))
+                removed = sum(1 for l in changes.splitlines() if l.startswith("-") and not l.startswith("---"))
+                st.caption(f"Current text vs this version: +{added} / −{removed} lines")
+                st.code(changes, language="diff")
+                if st.button("⏪ Restore this whole version", key="hist_restore"):
+                    out_copy = dict(out)
+                    out_copy["final"] = old_text
+                    out_copy["metadata"] = {**(out.get("metadata") or {}), **basic_metadata(old_text)}
+                    save_blog(out_copy)
+                    record_change(out_copy, "restore", section=labels[choice])
+                    st.session_state["last_out"] = out_copy
+                    st.rerun()
 
 # ────────── LOGS ──────────
 with tab_logs:

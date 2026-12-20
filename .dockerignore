@@ -1,0 +1,14 @@
+.env
+.git
+.cache
+.pytest_cache
+__pycache__
+**/__pycache__
+neww_env
+outputs
+logs
+images
+screenshots
+eval/results
+*.md
+!README.md

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "upgrade/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      # DejaVu gives the PDF export a Unicode font on Linux.
+      - name: System fonts
+        run: sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+
+      - name: Install
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint (pyflakes)
+        run: python -m pyflakes blogforge tests frontend.py
+
+      # No API keys: every test runs on fakes and a local stub server.
+      - name: Tests
+        run: python -m pytest -q
