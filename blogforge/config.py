@@ -90,6 +90,21 @@ BLOG_FILENAME = "blog.md"
 # Index of generated blogs and every version of their text (rewrites, restores).
 HISTORY_DB = Path(os.getenv("HISTORY_DB", str(OUTPUT_DIR / "history.sqlite")))
 
+# ---- Deployment ----------------------------------------------------------
+# Set APP_PASSWORD when the app is reachable by others, so strangers can't
+# spend your API quota. Empty = no password (local use).
+APP_PASSWORD = os.getenv("APP_PASSWORD", "")
+
+_PROVIDER_KEYS = {"groq": "GROQ_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
+                  "google_genai": "GOOGLE_API_KEY"}
+
+
+def missing_keys() -> list:
+    """API keys the pipeline needs that are not set."""
+    needed = [_PROVIDER_KEYS.get(LLM_PROVIDER, ""), "TAVILY_API_KEY"]
+    return [k for k in needed if k and not os.getenv(k)]
+
+
 # ---- Publishing (optional) ---------------------------------------------
 # Posts are created as drafts unless you choose otherwise in the UI.
 DEVTO_API_KEY = os.getenv("DEVTO_API_KEY", "")

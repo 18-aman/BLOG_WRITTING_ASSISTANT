@@ -109,3 +109,17 @@ def test_history_survives_restart_and_restores(fake):
     assert not at2.exception, at2.exception
     assert [v["kind"] for v in history.versions(blog_id)] == ["generated", "rewrite", "restore"]
     assert at2.session_state["last_out"]["final"] == history.version_text(vers[0]["id"])
+
+
+def test_password_gate(monkeypatch):
+    from blogforge import config
+
+    monkeypatch.setattr(config, "APP_PASSWORD", "s3cret")
+    at = AppTest.from_file("frontend.py", default_timeout=60).run()
+    assert not at.exception
+    assert len(at.sidebar.button) == 0  # nothing but the password box
+    at.text_input[0].input("wrong").run()
+    assert any("Wrong password" in e.value for e in at.error)
+    at.text_input[0].input("s3cret").run()
+    assert not at.exception
+    assert any("Generate" in b.label for b in at.sidebar.button)

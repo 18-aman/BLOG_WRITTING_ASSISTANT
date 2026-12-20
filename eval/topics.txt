@@ -1,0 +1,8 @@
+# Evaluation topics: one per line. A mix of evergreen (closed-book),
+# mixed (hybrid) and news (open-book) topics, so every route is exercised.
+How B-tree indexes work in relational databases
+Rust ownership and borrowing explained for Python developers
+Self-attention in transformers, step by step
+Vector databases vs traditional search: when to use which
+Latest open-weight LLM releases this month
+State of WebAssembly outside the browser this year

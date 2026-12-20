@@ -1,5 +1,7 @@
 # 📝 BlogForge
 
+[![CI](https://github.com/18-aman/BLOG_WRITTING_ASSISTANT/actions/workflows/ci.yml/badge.svg)](https://github.com/18-aman/BLOG_WRITTING_ASSISTANT/actions/workflows/ci.yml)
+
 **BlogForge** is an AI-powered blog writing assistant built using **LangGraph**, **LangChain**, **Groq (gpt-oss-120b / gpt-oss-20b)**, **Tavily Search**, and **Streamlit**. It automatically researches a topic, plans the content structure, generates section-wise blogs, and assembles them into a complete article through a multi-agent workflow.
 
 ---
@@ -70,11 +72,14 @@ BLOG-WRITTING_ASSISTANT/
 │   ├── export.py            # HTML / DOCX / PDF / front matter
 │   ├── publish.py           # Dev.to and Hashnode drafts
 │   ├── history.py           # SQLite history of blogs and versions
+│   ├── evaluate.py          # python -m blogforge.evaluate
 │   ├── storage.py, textutil.py, logging_setup.py
 │   └── agents/              # one module per step
 │       ├── router.py  research.py  planner.py  writer.py
 │       ├── editor.py  checks.py    visuals.py
 ├── tests/                   # unit tests (no API keys needed)
+├── eval/topics.txt          # evaluation topics; reports go to eval/results/
+├── Dockerfile, .github/workflows/ci.yml
 ├── outputs/                 # generated blogs, one folder each (git-ignored)
 │   ├── history.sqlite       # blog index + version history
 │   └── <slug>-<timestamp>/blog.md + images/
@@ -141,6 +146,7 @@ Optional settings in `.env`:
 | `CRITIC_MAX_ROUNDS` | `1` | Critic rewrite rounds (`0` turns the critic off) |
 | `CRITIC_THRESHOLD` | `7` | Sections scoring below this are rewritten |
 | `DEV_CACHE` | `0` | `1` caches LLM and search responses locally to save quota while developing |
+| `APP_PASSWORD` | – | Password-protects the app when deployed |
 | `DEVTO_API_KEY` | – | Lets the Export tab create Dev.to drafts (or paste a key in the UI) |
 | `HASHNODE_TOKEN`, `HASHNODE_PUBLICATION_ID` | – | Same for Hashnode |
 | `PUBLIC_IMAGE_BASE_URL` | – | Where the output folder's `images/` are hosted, so charts survive publishing |
@@ -193,6 +199,24 @@ The tests need no API keys. Unit tests cover citation validation, fact checking,
 
 ## 🔄 Workflow
 
+```mermaid
+flowchart TD
+    T([Topic + tone, audience, length]) --> R{Router}
+    R -- needs research --> S[Research<br/>Tavily search + source filter]
+    R -- evergreen --> P
+    S --> P[Planner<br/>outline with evidence ids]
+    P --> H{{Outline review<br/>interrupt + SQLite checkpoint}}
+    H -- approve / edit --> W1[Writer 1] & W2[Writer 2] & W3[Writer n]
+    W1 & W2 & W3 --> C{Critic<br/>score each section 1-10}
+    C -- weak sections --> RV[Rewrite with critic notes] --> C
+    C -- good enough --> M[Merge] --> E[Editor<br/>safe find/replace edits]
+    E --> F[Fact check<br/>numbers vs sources]
+    F --> V[Citation check<br/>links only to real sources]
+    V --> VP[Plan visuals] --> VB[Mermaid diagrams + Matplotlib charts]
+    VB --> O[(blog.md + images<br/>history.sqlite)]
+    O --> X[Export HTML / DOCX / PDF / Hugo<br/>Publish to Dev.to / Hashnode]
+```
+
 1. User enters a blog topic.
 2. Router agent determines the execution strategy.
 3. Research agent gathers relevant information.
@@ -203,6 +227,39 @@ The tests need no API keys. Unit tests cover citation validation, fact checking,
 8. Visuals are planned; diagrams are rendered from Mermaid code and charts from source numbers.
 9. The assembler places visuals, adds References and saves the final blog.
 10. Users can rewrite individual sections if required.
+
+---
+
+## 📏 Evaluation
+
+`python -m blogforge.evaluate` runs every topic in `eval/topics.txt` through the full pipeline and writes a report to `eval/results/`. For each blog it measures, independently of the pipeline's own counters:
+
+- **Citation accuracy**: share of `[n]` citation links that point at source *n*
+- **Links not in sources**: any link whose URL is not a gathered source (fabricated links)
+- **Unsupported numbers**: sentences with figures that appear in no source
+- Time, words, sections, visuals, critic score before → after, tokens and estimated cost per model
+
+```bash
+python -m blogforge.evaluate --limit 3 --pause 30
+python -m blogforge.evaluate --price openai/gpt-oss-120b=0.15,0.60   # your current prices
+```
+
+The free Groq tier allows about 100 requests per model per day and a blog takes roughly 15–20, so evaluate a few topics at a time there.
+
+---
+
+## ☁️ Deployment
+
+**Streamlit Community Cloud**: point it at `frontend.py`, then add `GROQ_API_KEY`, `TAVILY_API_KEY` and `APP_PASSWORD` under *Secrets* (top-level secrets are exposed as environment variables, which is what BlogForge reads).
+
+**Docker** (Hugging Face Spaces with the Docker SDK, Render, Railway, any VM):
+
+```bash
+docker build -t blogforge .
+docker run -p 8501:8501 --env-file .env blogforge
+```
+
+Set `APP_PASSWORD` on any deployment others can reach: without it, anyone with the URL can spend your API quota. Generated blogs and `history.sqlite` live in `outputs/`, which is temporary on most free hosts.
 
 ---
 
@@ -262,7 +319,6 @@ pip install -r requirements.txt
 
 ## 🔮 Future Improvements
 
-- 🌐 Deployment on Streamlit Cloud
 - 📚 Blog templates and customization
 
 ---

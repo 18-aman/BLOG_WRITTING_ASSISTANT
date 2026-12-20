@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import uuid
 import re
@@ -43,6 +44,17 @@ st.set_page_config(
 # ─────────────────────────────────────────────
 _CSS = (Path(__file__).parent / "ui" / "styles.css").read_text(encoding="utf-8")
 st.markdown(f"<style>{_CSS}</style>", unsafe_allow_html=True)
+
+# Optional password gate for shared deployments (APP_PASSWORD in .env / secrets).
+if config.APP_PASSWORD and not st.session_state.get("authed"):
+    st.markdown("### 🔒 BlogForge")
+    pw = st.text_input("Password", type="password")
+    if pw and hmac.compare_digest(pw.encode(), config.APP_PASSWORD.encode()):
+        st.session_state["authed"] = True
+        st.rerun()
+    elif pw:
+        st.error("Wrong password.")
+    st.stop()
 
 
 # ─────────────────────────────────────────────
@@ -400,6 +412,10 @@ with st.sidebar:
                                  help="Pause after planning so you can edit, add or remove sections.")
 
     run_btn = st.button("🚀 Generate Blog", type="primary", width="stretch")
+    _missing = config.missing_keys()
+    if _missing:
+        st.warning(f"Missing API key(s): {', '.join(_missing)}. Add them to .env "
+                   "(or the host's secrets) before generating.")
 
     # ── Past blogs ──
     st.divider()

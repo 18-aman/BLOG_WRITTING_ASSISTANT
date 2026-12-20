@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Optional
 
@@ -32,10 +33,33 @@ def _make_llm(model: str):
     return init_chat_model(model, model_provider=config.LLM_PROVIDER, **kwargs)
 
 
+class _LazyLLM:
+    """Builds the chat model on first use, so importing blogforge (tests, CI,
+    the UI's first paint) needs no API key. Behaves like the model itself."""
+
+    def __init__(self, model_setting: str):
+        self._setting = model_setting
+        self._llm = None
+        self._lock = threading.Lock()
+
+    def _get(self):
+        if self._llm is None:
+            with self._lock:
+                if self._llm is None:
+                    self._llm = _make_llm(getattr(config, self._setting))
+        return self._llm
+
+    def __getattr__(self, name):
+        return getattr(self._get(), name)
+
+    def __repr__(self) -> str:
+        return f"<lazy {getattr(config, self._setting)}>"
+
+
 # max_retries: on a 429 (tokens-per-minute limit) the SDK waits out the
 # Retry-After and retries instead of crashing the run.
-fast_llm = _make_llm(config.FAST_MODEL)    # router, research filter, image planning
-smart_llm = _make_llm(config.SMART_MODEL)  # planner, section writers, rewrites
+fast_llm = _LazyLLM("FAST_MODEL")    # router, research filter, image planning
+smart_llm = _LazyLLM("SMART_MODEL")  # planner, section writers, rewrites
 
 if config.DEV_CACHE:
     from langchain_core.globals import set_llm_cache
