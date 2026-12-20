@@ -249,7 +249,7 @@ The free Groq tier allows about 100 requests per model per day and a blog takes 
 
 ## ☁️ Deployment
 
-**Streamlit Community Cloud**: point it at `frontend.py`, then add `GROQ_API_KEY`, `TAVILY_API_KEY` and `APP_PASSWORD` under *Secrets* (top-level secrets are exposed as environment variables, which is what BlogForge reads).
+**Streamlit Community Cloud**: point it at `frontend.py`, then add `GROQ_API_KEY`, `TAVILY_API_KEY` and `APP_PASSWORD` under *Secrets* (top-level secrets are exposed as environment variables, which is what BlogForge reads). `packages.txt` installs the DejaVu font so PDF exports keep curly quotes, dashes and symbols.
 
 **Docker** (Hugging Face Spaces with the Docker SDK, Render, Railway, any VM):
 
