@@ -87,3 +87,15 @@ COVER_IMAGE = os.getenv("COVER_IMAGE", "none").strip().lower()
 #   images/
 OUTPUT_DIR = PROJECT_ROOT / os.getenv("OUTPUT_DIR", "outputs")
 BLOG_FILENAME = "blog.md"
+
+# ---- Publishing (optional) ---------------------------------------------
+# Posts are created as drafts unless you choose otherwise in the UI.
+DEVTO_API_KEY = os.getenv("DEVTO_API_KEY", "")
+DEVTO_API_URL = os.getenv("DEVTO_API_URL", "https://dev.to/api").rstrip("/")
+HASHNODE_TOKEN = os.getenv("HASHNODE_TOKEN", "")
+HASHNODE_PUBLICATION_ID = os.getenv("HASHNODE_PUBLICATION_ID", "")
+HASHNODE_API_URL = os.getenv("HASHNODE_API_URL", "https://gql.hashnode.com")
+# Charts are local PNGs; set this to where you host the output folder's
+# images/ (e.g. a GitHub raw URL) to keep them when publishing. Diagrams
+# always work because they are re-linked to mermaid.ink.
+PUBLIC_IMAGE_BASE_URL = os.getenv("PUBLIC_IMAGE_BASE_URL", "").rstrip("/")

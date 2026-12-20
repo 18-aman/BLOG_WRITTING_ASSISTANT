@@ -21,6 +21,8 @@
 - ✋ Outline review: the run pauses after planning (LangGraph interrupt + SQLite checkpointer) so you can edit, add or remove sections, then resumes
 - 🧑‍⚖️ Critic loop: an LLM judge scores every section 1–10 and weak sections are rewritten with its notes
 - 🎛️ Tone, audience and length presets, plus "match my writing style" from a pasted sample
+- 📤 Export to Markdown, standalone HTML (images embedded), Word (.docx), PDF, and Hugo/Jekyll posts with YAML front matter
+- 🚀 Publish to Dev.to or Hashnode as a draft (or live), with diagrams re-linked to public image URLs
 - 🎨 Interactive Streamlit interface
 - 📝 Complete blog generation from a single topic
 
@@ -64,6 +66,8 @@ BLOG-WRITTING_ASSISTANT/
 │   ├── citations.py         # citation validation + References
 │   ├── grounding.py         # finds numbers no source supports
 │   ├── render.py            # Mermaid / chart / cover rendering
+│   ├── export.py            # HTML / DOCX / PDF / front matter
+│   ├── publish.py           # Dev.to and Hashnode drafts
 │   ├── storage.py, textutil.py, logging_setup.py
 │   └── agents/              # one module per step
 │       ├── router.py  research.py  planner.py  writer.py
@@ -134,6 +138,9 @@ Optional settings in `.env`:
 | `CRITIC_MAX_ROUNDS` | `1` | Critic rewrite rounds (`0` turns the critic off) |
 | `CRITIC_THRESHOLD` | `7` | Sections scoring below this are rewritten |
 | `DEV_CACHE` | `0` | `1` caches LLM and search responses locally to save quota while developing |
+| `DEVTO_API_KEY` | – | Lets the Export tab create Dev.to drafts (or paste a key in the UI) |
+| `HASHNODE_TOKEN`, `HASHNODE_PUBLICATION_ID` | – | Same for Hashnode |
+| `PUBLIC_IMAGE_BASE_URL` | – | Where the output folder's `images/` are hosted, so charts survive publishing |
 
 ---
 
@@ -157,6 +164,7 @@ http://localhost:8501
 python -m blogforge "How B-tree indexes work"
 python -m blogforge "Latest open-weight LLM releases" --json
 python -m blogforge "Rust ownership" --tone Conversational --length short --style-file my_post.txt
+python -m blogforge "Rust ownership" --export html,docx,pdf,hugo   # extra files next to blog.md
 ```
 
 ---
@@ -176,7 +184,7 @@ pytest
 pyflakes blogforge frontend.py
 ```
 
-The tests need no API keys. Unit tests cover citation validation, fact checking, the editor's safety rules and rendering. `tests/test_graph.py` runs the whole LangGraph pipeline with a fake LLM (critic loop, outline review pause and resume), and `tests/test_ui.py` drives the real Streamlit page headlessly.
+The tests need no API keys. Unit tests cover citation validation, fact checking, the editor's safety rules, rendering and exports; publishing is tested against a local stub server. `tests/test_graph.py` runs the whole LangGraph pipeline with a fake LLM (critic loop, outline review pause and resume), and `tests/test_ui.py` drives the real Streamlit page headlessly.
 
 ---
 
@@ -239,6 +247,7 @@ Read the final assembled article.
 - tavily-python
 - python-dotenv
 - pydantic
+- markdown-it-py, python-docx, fpdf2 (exports)
 
 Install all dependencies using:
 
@@ -250,9 +259,6 @@ pip install -r requirements.txt
 
 ## 🔮 Future Improvements
 
-- 📄 PDF export support
-- 📑 Word document export
-- 🎨 Multiple writing styles
 - 🌐 Deployment on Streamlit Cloud
 - 💾 Persistent chat memory
 - 📚 Blog templates and customization

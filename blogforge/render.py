@@ -74,14 +74,19 @@ def png_width_for(svg: str, lo: int = 500, hi: int = 1400) -> int:
     return int(max(lo, min(hi, natural * 2)))
 
 
+def mermaid_ink_url(code: str, width: int = 1200) -> str:
+    """Public PNG URL for a diagram (used when publishing to other sites)."""
+    encoded = base64.urlsafe_b64encode((_MERMAID_INIT + code).encode("utf-8")).decode("ascii")
+    return f"{config.MERMAID_INK_URL}/img/{encoded}?type=png&width={width}&bgColor=FFFFFF"
+
+
 def render_mermaid_png(code: str, width: int = 1200) -> bytes:
     """Crisp PNG: mermaid.ink at the given width, Kroki as a fallback."""
     full = _MERMAID_INIT + code
     errors: List[str] = []
 
-    encoded = base64.urlsafe_b64encode(full.encode("utf-8")).decode("ascii")
     try:
-        ct, data = _http(f"{config.MERMAID_INK_URL}/img/{encoded}?type=png&width={width}&bgColor=FFFFFF")
+        ct, data = _http(mermaid_ink_url(code, width))
         if ct.startswith("image") and data:
             return data
         errors.append(f"mermaid.ink returned {ct}")

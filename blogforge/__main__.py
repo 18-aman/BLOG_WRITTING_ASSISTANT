@@ -2,6 +2,7 @@
 
     python -m blogforge "How B-tree indexes work"
     python -m blogforge "Latest open-weight LLMs" --as-of 2026-12-20 --json
+    python -m blogforge "Rust ownership" --export html,docx,pdf,hugo
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import sys
 import time
 import uuid
 from datetime import date
+from pathlib import Path
 
 from blogforge.logging_setup import setup_logging
 
@@ -42,6 +44,28 @@ def run(topic: str, as_of: str | None = None, preferences: dict | None = None) -
     )
 
 
+EXPORTS = ("html", "docx", "pdf", "hugo", "jekyll")
+
+
+def write_exports(md: str, folder: Path, formats: list[str]) -> list[str]:
+    """Write the requested export files into the blog's folder; return their paths."""
+    from blogforge import export
+
+    written = []
+    for fmt in formats:
+        if fmt == "html":
+            path, data = folder / "blog.html", export.to_html(md, folder).encode("utf-8")
+        elif fmt == "docx":
+            path, data = folder / "blog.docx", export.to_docx(md, folder)
+        elif fmt == "pdf":
+            path, data = folder / "blog.pdf", export.to_pdf(md, folder)
+        else:
+            path, data = folder / f"blog.{fmt}.md", export.front_matter(md, flavor=fmt).encode("utf-8")
+        path.write_bytes(data)
+        written.append(str(path))
+    return written
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="blogforge", description="Generate a researched, fact-checked blog post.")
     parser.add_argument("topic")
@@ -51,7 +75,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--audience", help='e.g. "backend engineers new to databases"')
     parser.add_argument("--length", choices=["short", "medium", "long"])
     parser.add_argument("--style-file", help="A text file with a sample of your writing to match.")
+    parser.add_argument("--export", default="",
+                        help="Extra files to write next to blog.md: any of html,docx,pdf,hugo,jekyll")
     args = parser.parse_args(argv)
+    formats = [f.strip().lower() for f in args.export.split(",") if f.strip()]
+    unknown = set(formats) - set(EXPORTS)
+    if unknown:
+        parser.error(f"unknown export format(s): {', '.join(sorted(unknown))}")
     prefs = {"tone": args.tone, "audience": args.audience, "length": args.length}
     if args.style_file:
         with open(args.style_file, encoding="utf-8") as fh:
@@ -62,12 +92,16 @@ def main(argv: list[str] | None = None) -> int:
     out = run(args.topic, args.as_of, prefs)
     meta = dict(out.get("metadata") or {})
     meta.update(mode=out.get("mode"), output_dir=out.get("output_dir"), seconds=round(time.time() - t, 1))
+    if formats and out.get("final") and out.get("output_dir"):
+        meta["exports"] = write_exports(out["final"], Path(out["output_dir"]), formats)
     if args.json:
         print(json.dumps(meta, indent=2))
     else:
         print(f"\nSaved to {meta['output_dir']}")
         print(f"{meta.get('word_count')} words, {meta.get('section_count')} sections, mode {meta['mode']}, "
               f"{meta.get('sources_cited')} sources cited, {meta['seconds']}s")
+        for p in meta.get("exports", []):
+            print(f"  + {p}")
     return 0
 
 

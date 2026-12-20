@@ -17,7 +17,7 @@ import streamlit as st
 # ─────────────────────────────────────────────
 from langgraph.types import Command
 
-from blogforge import config, preferences
+from blogforge import config, export, preferences, publish
 from blogforge.agents.writer import regenerate_section
 from blogforge.graph import app
 from blogforge.logging_setup import setup_logging
@@ -80,6 +80,19 @@ def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:
                     # keep the images/ prefix so the .md's relative links work
                     z.write(p, arcname=str(Path("images") / p.relative_to(images_dir)))
     return buf.getvalue()
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def export_file(kind: str, md_text: str, base_dir: str) -> bytes:
+    """HTML/DOCX/PDF bytes, cached per blog text so reruns don't rebuild them."""
+    base = Path(base_dir)
+    if kind == "html":
+        return export.to_html(md_text, base).encode("utf-8")
+    if kind == "docx":
+        return export.to_docx(md_text, base)
+    if kind == "pdf":
+        return export.to_pdf(md_text, base)
+    raise ValueError(kind)
 
 
 def images_zip(images_dir: Path) -> Optional[bytes]:
@@ -1084,8 +1097,10 @@ with tab_export:
         md_filename = f"{safe_slug(blog_title)}.md"
 
         st.markdown("### Download Options")
+        slug = safe_slug(blog_title)
+        base_dir = str(blog_base_dir(out).resolve())
 
-        col1, col2 = st.columns(2)
+        col1, col2, col3 = st.columns(3)
         with col1:
             st.download_button(
                 "⬇️ Markdown (.md)",
@@ -1099,10 +1114,116 @@ with tab_export:
             st.download_button(
                 "📦 Full Bundle (.zip)",
                 data=bundle,
-                file_name=f"{safe_slug(blog_title)}_bundle.zip",
+                file_name=f"{slug}_bundle.zip",
                 mime="application/zip",
                 width="stretch",
             )
+        with col3:
+            st.download_button(
+                "🌐 Web page (.html)",
+                data=export_file("html", final_md, base_dir),
+                file_name=f"{slug}.html",
+                mime="text/html",
+                width="stretch",
+                help="One self-contained file: images are embedded.",
+            )
+
+        col4, col5, col6 = st.columns(3)
+        with col4:
+            try:
+                docx_bytes = export_file("docx", final_md, base_dir)
+                st.download_button(
+                    "📝 Word (.docx)",
+                    data=docx_bytes,
+                    file_name=f"{slug}.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    width="stretch",
+                )
+            except Exception as e:
+                st.warning(f"Word export failed: {e}")
+        with col5:
+            try:
+                pdf_bytes = export_file("pdf", final_md, base_dir)
+                st.download_button(
+                    "📄 PDF (.pdf)",
+                    data=pdf_bytes,
+                    file_name=f"{slug}.pdf",
+                    mime="application/pdf",
+                    width="stretch",
+                )
+            except Exception as e:
+                st.warning(f"PDF export failed: {e}")
+        with col6:
+            flavor = st.selectbox(
+                "Static site", ["Hugo", "Jekyll"], key="fm_flavor", label_visibility="collapsed"
+            )
+            fm_md = export.front_matter(
+                final_md, flavor=flavor.lower(),
+                tags=publish.suggested_tags(plan_dict, final_md),
+            )
+            st.download_button(
+                f"🧾 {flavor} post (.md)",
+                data=fm_md.encode("utf-8"),
+                file_name=(f"{date.today().isoformat()}-{slug}.md" if flavor == "Jekyll" else f"{slug}.md"),
+                mime="text/markdown",
+                width="stretch",
+                help="Markdown with YAML front matter (title, date, description, tags, draft).",
+            )
+
+        # ── Publish ──
+        st.markdown("### Publish")
+        with st.expander("🚀 Send to Dev.to or Hashnode", expanded=False):
+            platform = st.radio("Platform", ["Dev.to", "Hashnode"], horizontal=True, key="pub_platform")
+            default_tags = ", ".join(publish.suggested_tags(plan_dict, final_md))
+            tags_text = st.text_input(
+                "Tags (comma separated)", value=default_tags, key="pub_tags",
+                help="Dev.to keeps the first 4, letters and digits only.",
+            )
+            if platform == "Dev.to":
+                key = st.text_input(
+                    "Dev.to API key", type="password", key="pub_devto_key",
+                    placeholder="Using DEVTO_API_KEY from .env" if config.DEVTO_API_KEY else "dev.to → Settings → Extensions",
+                ) or config.DEVTO_API_KEY
+            else:
+                key = st.text_input(
+                    "Hashnode token", type="password", key="pub_hn_key",
+                    placeholder="Using HASHNODE_TOKEN from .env" if config.HASHNODE_TOKEN else "hashnode.com → Settings → Developer",
+                ) or config.HASHNODE_TOKEN
+                pub_id = st.text_input(
+                    "Publication id", value=config.HASHNODE_PUBLICATION_ID, key="pub_hn_pub",
+                )
+            go_live = st.checkbox(
+                "Publish publicly now (otherwise a private draft)", value=False, key="pub_live",
+            )
+
+            web = publish.prepare_for_web(final_md, blog_base_dir(out))
+            if web.relinked:
+                st.caption(f"Images re-linked to public URLs: {', '.join(web.relinked)}")
+            if web.dropped:
+                st.warning(
+                    "These local images have no public URL and will be left out: "
+                    f"{', '.join(web.dropped)}. Set PUBLIC_IMAGE_BASE_URL in .env to keep them."
+                )
+
+            label = ("🚀 Publish now" if go_live else "💾 Create draft") + f" on {platform}"
+            if st.button(label, type="primary", key="pub_go", disabled=not key):
+                try:
+                    with st.spinner(f"Sending to {platform}…"):
+                        tags = publish.split_tags(tags_text)
+                        if platform == "Dev.to":
+                            res = publish.publish_devto(
+                                key, publish.devto_payload(web.markdown, tags=tags, published=go_live)
+                            )
+                        else:
+                            res = publish.publish_hashnode(
+                                key, pub_id, web.markdown, tags=tags, draft=not go_live
+                            )
+                    where = res.get("url") or f"your {platform} dashboard (id {res.get('id')})"
+                    state_word = "Published" if res.get("published") else "Draft saved"
+                    st.success(f"{state_word}: {where}")
+                    log(f"📤 {state_word} on {platform}: {where}")
+                except publish.PublishError as e:
+                    st.error(str(e))
 
         st.markdown("### Copy Raw Markdown")
         st.code(final_md, language="markdown")
