@@ -11,3 +11,4 @@ Thumbs.db
 # Generated output and local caches
 outputs/
 .cache/
+logs/

@@ -1,7 +1,6 @@
-import pytest
-
-backend = pytest.importorskip("backend")
-Edit = backend.Edit
+from blogforge.agents import editor as backend
+from blogforge.agents.editor import Edit
+from blogforge.textutil import tidy
 
 POST = (
     "# Title\n\n## Section\n\nYou'll notice B-trees are fast [1]. B-trees are fast.\n\n"
@@ -16,7 +15,7 @@ def test_exact_single_match_is_applied():
 
 def test_edit_that_drops_a_citation_is_rejected():
     md, n = backend._apply_edits(POST, [Edit(find="B-trees are fast [1].", replace="They are fast.")])
-    assert n == 0 and md == backend._tidy(POST)
+    assert n == 0 and md == tidy(POST)
 
 
 def test_ambiguous_or_missing_find_is_rejected():
@@ -33,7 +32,7 @@ def test_headings_and_code_are_protected():
 
 def test_tidy_keeps_code_indentation():
     md = "Text  with   spaces .\n\n\n\n```python\nif x:\n    y  =  1\n```\n"
-    out = backend._tidy(md)
+    out = tidy(md)
     assert "Text with spaces." in out
     assert "    y  =  1" in out
     assert "\n\n\n" not in out

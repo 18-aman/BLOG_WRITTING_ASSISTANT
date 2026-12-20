@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import List, Optional
 
-import config
+from blogforge import config
 
 _UA = {"User-Agent": "BlogForge/2.0"}
 

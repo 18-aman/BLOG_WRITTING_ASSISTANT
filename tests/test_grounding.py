@@ -1,4 +1,4 @@
-from grounding import find_unsupported
+from blogforge.grounding import find_unsupported
 
 SOURCES = [
     {
@@ -47,7 +47,7 @@ def test_no_sources_means_nothing_to_check():
 
 
 def test_chart_values_must_be_in_sources():
-    from grounding import number_in_sources
+    from blogforge.grounding import number_in_sources
 
     assert number_in_sources(422.0, SOURCES)
     assert number_in_sources(40.4, SOURCES)

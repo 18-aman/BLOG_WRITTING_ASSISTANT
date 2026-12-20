@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Tuple
 
 # fenced ``` blocks and `inline code`, captured so we can skip them
 _CODE_RE = re.compile(r"(```.*?```|`[^`\n]+`)", re.DOTALL)
@@ -55,7 +55,7 @@ class CitationReport:
         }
 
 
-def _split_code(md: str) -> List[Tuple[bool, str]]:
+def split_code(md: str) -> List[Tuple[bool, str]]:
     """Split into (is_code, text) chunks."""
     out: List[Tuple[bool, str]] = []
     last = 0
@@ -113,7 +113,7 @@ def apply_citations(md: str, sources: Iterable[dict]) -> Tuple[str, CitationRepo
         return "".join(out)
 
     chunks = []
-    for is_code, text in _split_code(md):
+    for is_code, text in split_code(md):
         if is_code:
             chunks.append(text)
             continue

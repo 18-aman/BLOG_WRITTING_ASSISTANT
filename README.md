@@ -50,21 +50,25 @@
 ```text
 BLOG-WRITTING_ASSISTANT/
 │
-├── frontend.py         # Streamlit UI
-├── backend.py          # LangGraph pipeline
-├── config.py           # models, concurrency, cache and output settings
-├── requirements.txt
-├── .env.example
-├── README.md
-├── outputs/            # generated blogs (one folder per blog, git-ignored)
-│   └── <slug>-<timestamp>/
-│       ├── blog.md
-│       └── images/
+├── frontend.py              # Streamlit UI (streamlit run frontend.py)
+├── ui/styles.css            # UI theme
+├── blogforge/               # the pipeline package
+│   ├── __main__.py          # CLI: python -m blogforge "topic"
+│   ├── graph.py             # LangGraph wiring (main graph + reducer subgraph)
+│   ├── config.py            # models, concurrency, cache, visuals, output settings
+│   ├── llm.py               # two model tiers, dev cache, structured-output retries
+│   ├── schemas.py           # Pydantic models + graph State
+│   ├── citations.py         # citation validation + References
+│   ├── grounding.py         # finds numbers no source supports
+│   ├── render.py            # Mermaid / chart / cover rendering
+│   ├── storage.py, textutil.py, logging_setup.py
+│   └── agents/              # one module per step
+│       ├── router.py  research.py  planner.py  writer.py
+│       ├── editor.py  checks.py    visuals.py
+├── tests/                   # unit tests (no API keys needed)
+├── outputs/                 # generated blogs, one folder each (git-ignored)
+│   └── <slug>-<timestamp>/blog.md + images/
 └── screenshots/
-    ├── home_page.png
-    ├── generation_pipeline.png
-    ├── generated_blog_1.png
-    └── generated_blog_2.png
 ```
 
 ---
@@ -142,11 +146,28 @@ http://localhost:8501
 
 ---
 
+## 💻 Command line
+
+```bash
+python -m blogforge "How B-tree indexes work"
+python -m blogforge "Latest open-weight LLM releases" --json
+```
+
+---
+
+## 🔭 Logging and tracing
+
+- Logs go to the console and `logs/blogforge.log` (`LOG_LEVEL` in `.env`).
+- Set `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` in `.env` to trace every LLM call in LangSmith. Runs are tagged `ui` or `cli` with the topic as metadata.
+
+---
+
 ## 🧪 Tests
 
 ```bash
 pip install -r requirements-dev.txt
 pytest
+pyflakes blogforge frontend.py
 ```
 
 The tests cover citation validation, fact checking and the editor's safety rules. They need no API keys.

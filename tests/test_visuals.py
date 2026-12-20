@@ -1,4 +1,4 @@
-import visuals
+from blogforge import render as visuals
 
 
 def test_extract_mermaid_from_fenced_reply():

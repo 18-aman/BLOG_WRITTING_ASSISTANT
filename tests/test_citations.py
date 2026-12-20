@@ -1,4 +1,4 @@
-from citations import apply_citations, normalize_url, references_section, strip_references
+from blogforge.citations import apply_citations, normalize_url, references_section, strip_references
 
 SOURCES = [
     {"id": 1, "url": "https://a.com/x", "title": "A", "source": "a.com", "published_at": "2026-12-01"},
