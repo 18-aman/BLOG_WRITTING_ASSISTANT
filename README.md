@@ -1,8 +1,10 @@
 # 📝 BlogForge
 
-[![CI](https://github.com/18-aman/BLOG_WRITTING_ASSISTANT/actions/workflows/ci.yml/badge.svg)](https://github.com/18-aman/BLOG_WRITTING_ASSISTANT/actions/workflows/ci.yml)
+[![CI](https://github.com/18-aman/BLOG_WRITTING_ASSISTANT/actions/workflows/ci.yml/badge.svg)](https://github.com/18-aman/BLOG_WRITTING_ASSISTANT/actions/workflows/ci.yml) [![Live demo](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://blogforge-aman.streamlit.app)
 
 **BlogForge** is an AI-powered blog writing assistant built using **LangGraph**, **LangChain**, **Groq (gpt-oss-120b / gpt-oss-20b)**, **Tavily Search**, and **Streamlit**. It automatically researches a topic, plans the content structure, generates section-wise blogs, and assembles them into a complete article through a multi-agent workflow.
+
+**Live demo:** [blogforge-aman.streamlit.app](https://blogforge-aman.streamlit.app) (password-protected so visitors don't use up the free API quota; ask the author for access).
 
 ---
 
