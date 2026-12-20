@@ -821,16 +821,12 @@ with tab_preview:
             is_intro = sec["is_intro"]
 
             if is_intro:
-                st.markdown('<div class="preview-wrap">', unsafe_allow_html=True)
                 render_markdown_with_local_images(sec["full"], blog_base_dir(out))
-                st.markdown('</div>', unsafe_allow_html=True)
                 continue
 
             heading_text = heading.lstrip("#").strip()
             if heading_text.lower() == "references":
-                st.markdown('<div class="preview-wrap">', unsafe_allow_html=True)
                 render_markdown_with_local_images(sec["full"], blog_base_dir(out))
-                st.markdown('</div>', unsafe_allow_html=True)
                 continue
             task_match = find_task_for_heading(heading_text, tasks)
             task_id = task_match["id"] if task_match else f"sec_{idx}"
@@ -852,7 +848,6 @@ with tab_preview:
                         st.session_state["regen_open"] = task_id
 
             if st.session_state["regen_open"] == task_id:
-                st.markdown('<div class="regen-panel">', unsafe_allow_html=True)
                 st.markdown(f'<div class="regen-label">♻️ Rewriting: {heading_text}</div>', unsafe_allow_html=True)
 
                 instructions = st.text_area(
@@ -913,7 +908,6 @@ with tab_preview:
                                 st.session_state["regen_open"] = None
                                 st.rerun()
 
-                st.markdown('</div>', unsafe_allow_html=True)
 
                 if run_regen:
                     with st.spinner(f"Rewriting *{heading_text}*…"):
@@ -997,9 +991,7 @@ with tab_preview:
                         except Exception as e:
                             st.error(f"Regeneration failed: {e}")
 
-            st.markdown('<div class="preview-wrap" style="border-top:none;border-radius:0 0 10px 10px;padding-top:12px;">', unsafe_allow_html=True)
             render_markdown_with_local_images(sec["full"], blog_base_dir(out))
-            st.markdown('</div>', unsafe_allow_html=True)
 
         if out.get("history_id"):
             total_rewrites = sum(1 for v in history.versions(out["history_id"]) if v["kind"] == "rewrite")

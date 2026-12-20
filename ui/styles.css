@@ -324,7 +324,7 @@ html, body, .stApp {
 }
 
 /* ── Buttons ── */
-.stButton > button {
+.stButton button {
     background: var(--amber) !important;
     color: #0f0f11 !important;
     border: none !important;
@@ -334,8 +334,9 @@ html, body, .stApp {
     font-size: 0.9rem !important;
     transition: opacity 0.2s !important;
 }
-.stButton > button:hover { opacity: 0.88 !important; }
-.stButton > button[kind="secondary"] {
+.stButton button:hover { opacity: 0.88 !important; }
+.stButton button[kind="secondary"],
+.stButton button[data-testid="stBaseButton-secondary"] {
     background: var(--surface2) !important;
     color: var(--text) !important;
     border: 1px solid var(--border) !important;
