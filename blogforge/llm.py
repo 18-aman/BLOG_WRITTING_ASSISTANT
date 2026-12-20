@@ -1,6 +1,7 @@
 """LLM setup: two model tiers, the dev cache, and the structured-output helper."""
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -70,6 +71,29 @@ if config.DEV_CACHE:
     logger.info("DEV_CACHE on: LLM responses are cached in %s", config.CACHE_DIR)
 
 
+def unwrap_schema_echo(schema, raw):
+    """gpt-oss sometimes answers in the *shape of the JSON schema*:
+    {"description": "", "properties": {<the real object>}}. Those replies
+    still validate, because every field has a default, but they come out empty.
+    Detect the wrapper and validate what is inside it instead."""
+    content = getattr(raw, "content", None)
+    if not isinstance(content, str) or '"properties"' not in content:
+        return None
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return None
+    inner = data.get("properties") if isinstance(data, dict) else None
+    if not isinstance(inner, dict) or "properties" in schema.model_fields:
+        return None
+    try:
+        result = schema.model_validate(inner)
+    except ValidationError:
+        return None
+    logger.info("%s: unwrapped a schema-shaped reply", schema.__name__)
+    return result
+
+
 def invoke_structured(
     schema,
     messages,
@@ -85,7 +109,9 @@ def invoke_structured(
     can fix the specific problem. (429 rate-limit retries are handled lower down
     by the SDK via max_retries.) Defaults to the fast model.
     """
-    runner = (llm or fast_llm).with_structured_output(schema, method=config.STRUCTURED_METHOD)
+    runner = (llm or fast_llm).with_structured_output(
+        schema, method=config.STRUCTURED_METHOD, include_raw=True
+    )
     base_messages = list(messages)
     last_err: Optional[Exception] = None
 
@@ -95,9 +121,10 @@ def invoke_structured(
             fix = nudge or f"Your previous output was rejected. Return valid {schema.__name__} JSON."
             msgs = base_messages + [HumanMessage(content=f"{fix}\nError was: {str(last_err)[:400]}")]
         try:
-            result = runner.invoke(msgs)
-            if result is None:  # some providers return None when parsing fails
-                raise ValueError("model returned no structured output")
+            out = runner.invoke(msgs)
+            result = unwrap_schema_echo(schema, out.get("raw")) or out.get("parsed")
+            if result is None:  # parsing failed, or the provider returned nothing
+                raise out.get("parsing_error") or ValueError("model returned no structured output")
             return result
         except _RETRYABLE_STRUCTURED_ERRORS as e:  # type: ignore
             last_err = e
