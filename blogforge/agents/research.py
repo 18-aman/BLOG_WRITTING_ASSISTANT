@@ -109,7 +109,35 @@ Keep at most 12. Order them best first.
 """
 
 
+class NoSourcesError(RuntimeError):
+    """A news post was requested but web research returned nothing to cite."""
+
+
+NO_SOURCES_MSG = (
+    "Web research returned no usable sources, so BlogForge stopped instead of writing "
+    "news from memory. Check that TAVILY_API_KEY is set and valid (and has quota left), "
+    "or try a broader topic or a longer recency window."
+)
+
+
 def research_node(state: State) -> dict:
+    """Research, then refuse to let a news post be written without sources.
+
+    open_book with no evidence stops the run; hybrid falls back to closed_book so
+    the writers explain concepts and make no claims they cannot cite."""
+    out = _research(state)
+    if out.get("evidence"):
+        return out
+    mode = state.get("mode", "hybrid")
+    if mode == "open_book":
+        raise NoSourcesError(NO_SOURCES_MSG)
+    if mode == "hybrid":
+        logger.warning("No sources found; writing this post as closed_book.")
+        return {"evidence": [], "mode": "closed_book"}
+    return out
+
+
+def _research(state: State) -> dict:
     mode = state.get("mode", "hybrid")
     queries = (state.get("queries") or [])[:8]  # cap queries
     per_query = int(state.get("max_results_per_query") or 4)

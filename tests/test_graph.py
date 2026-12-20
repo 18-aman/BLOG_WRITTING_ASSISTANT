@@ -81,3 +81,23 @@ def test_outline_edits_validation():
                 tasks=[Task(id=1, title="A", goal="g", bullets=["x", "y", "z"], target_words=100)])
     with pytest.raises(ValueError):
         planner.apply_outline_edits(plan, {"tasks": [{"title": "  "}]}, [])
+
+
+def test_news_run_without_sources_stops(fake, monkeypatch):
+    """A news post with no search results must fail loudly, not be written from memory."""
+    from blogforge.agents import research
+
+    monkeypatch.setattr(research, "_tavily_search", lambda *a, **k: [])
+    state = {"topic": "AI news this week", "mode": "open_book", "queries": ["ai news"],
+             "as_of": "2026-12-20", "recency_days": 7}
+    with pytest.raises(research.NoSourcesError, match="TAVILY_API_KEY"):
+        research.research_node(state)
+
+
+def test_hybrid_run_without_sources_falls_back_to_closed_book(fake, monkeypatch):
+    from blogforge.agents import research
+
+    monkeypatch.setattr(research, "_tavily_search", lambda *a, **k: [])
+    state = {"topic": "Vector databases", "mode": "hybrid", "queries": ["vector db"],
+             "as_of": "2026-12-20", "recency_days": 30}
+    assert research.research_node(state) == {"evidence": [], "mode": "closed_book"}
