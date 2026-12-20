@@ -11,3 +11,4 @@ tavily-python==0.7.26
 groq==0.37.1
 pydantic==2.13.4
 python-dotenv==1.2.2
+matplotlib==3.11.2

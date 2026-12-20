@@ -47,6 +47,13 @@ REASONING_EFFORT = os.getenv("REASONING_EFFORT", "low")
 
 LLM_MAX_RETRIES = _env_int("LLM_MAX_RETRIES", 6)
 
+# How structured (JSON) output is requested. "json_schema" avoids tool-calling
+# quirks seen with gpt-oss on Groq (misnamed tools, broken tool-call JSON).
+# Other options: "function_calling", "json_mode".
+STRUCTURED_METHOD = os.getenv(
+    "STRUCTURED_METHOD", "json_schema" if LLM_PROVIDER == "groq" else "function_calling"
+)
+
 # How many section writers may run at once. Free tiers have tight
 # tokens-per-minute limits: keep 1 there, raise to 3-4 on a paid plan.
 MAX_CONCURRENCY = _env_int("MAX_CONCURRENCY", 1)
@@ -57,6 +64,15 @@ MAX_CONCURRENCY = _env_int("MAX_CONCURRENCY", 1)
 # pipeline stages. Turn it off for real runs (you'd get the same blog again).
 DEV_CACHE = _env_bool("DEV_CACHE", False)
 CACHE_DIR = PROJECT_ROOT / ".cache"
+
+# ---- Visuals --------------------------------------------------------------
+# Diagrams are Mermaid code rendered by these free services (both can be
+# self-hosted with Docker if you prefer: yuzutech/kroki, jihchi/mermaid.ink).
+KROKI_URL = os.getenv("KROKI_URL", "https://kroki.io").rstrip("/")
+MERMAID_INK_URL = os.getenv("MERMAID_INK_URL", "https://mermaid.ink").rstrip("/")
+MAX_VISUALS = _env_int("MAX_VISUALS", 3)
+# Decorative cover image at the top of the post: "none" or "pollinations".
+COVER_IMAGE = os.getenv("COVER_IMAGE", "none").strip().lower()
 
 # ---- Output -------------------------------------------------------------
 # Each generated blog gets its own folder: outputs/<slug>-<timestamp>/

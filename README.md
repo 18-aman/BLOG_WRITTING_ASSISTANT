@@ -16,6 +16,8 @@
 - 🛡️ Citation validation: links to anything that is not a gathered source are removed
 - 🔢 Fact check: numbers that appear in no source are flagged and corrected or removed
 - ✏️ Editor pass that removes repetition and filler across sections
+- 🧭 Accurate diagrams: the LLM writes Mermaid code, syntax errors are fed back for a fix, and it is rendered to PNG (Kroki / mermaid.ink)
+- 📊 Charts drawn with Matplotlib, only from numbers found in the sources
 - 🎨 Interactive Streamlit interface
 - 📝 Complete blog generation from a single topic
 
@@ -29,6 +31,10 @@
 - LangChain
 - Groq API
 - Tavily Search API
+
+### Visuals
+- Mermaid (rendered via Kroki / mermaid.ink)
+- Matplotlib
 
 ### Frontend
 - Streamlit
@@ -116,6 +122,8 @@ Optional settings in `.env`:
 | `FAST_MODEL` | `openai/gpt-oss-20b` | Router, research filter, image planning |
 | `SMART_MODEL` | `openai/gpt-oss-120b` | Planner, section writers, rewrites |
 | `MAX_CONCURRENCY` | `1` | Section writers running at once (raise on a paid plan) |
+| `MAX_VISUALS` | `3` | Most diagrams/charts per post |
+| `COVER_IMAGE` | `none` | `pollinations` adds a decorative cover image |
 | `DEV_CACHE` | `0` | `1` caches LLM and search responses locally to save quota while developing |
 
 ---
@@ -154,8 +162,9 @@ The tests cover citation validation, fact checking and the editor's safety rules
 5. Writer agents generate section-wise content, citing sources by number.
 6. The editor removes repetition; the fact checker fixes numbers no source supports.
 7. Citations are validated and turned into links; a References section is added.
-8. The assembler adds images and saves the final blog.
-9. Users can rewrite individual sections if required.
+8. Visuals are planned; diagrams are rendered from Mermaid code and charts from source numbers.
+9. The assembler places visuals, adds References and saves the final blog.
+10. Users can rewrite individual sections if required.
 
 ---
 
@@ -217,7 +226,6 @@ pip install -r requirements.txt
 - 📄 PDF export support
 - 📑 Word document export
 - 🎨 Multiple writing styles
-- 🖼️ Accurate diagrams generated as Mermaid code
 - 🌐 Deployment on Streamlit Cloud
 - 💾 Persistent chat memory
 - 📚 Blog templates and customization

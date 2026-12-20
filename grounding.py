@@ -82,3 +82,16 @@ def find_unsupported(md: str, sources: Iterable[dict]) -> List[UnsupportedClaim]
             if bad:
                 claims.append(UnsupportedClaim(sentence=sent.strip(), numbers=bad))
     return claims
+
+
+def number_in_sources(value: float, sources: Iterable[dict]) -> bool:
+    """True if this number is written in one of the sources (e.g. chart values).
+    422.0 matches "422", 40.4 matches "40.4", 1200 matches "1,200"."""
+    text = _norm_text(" ".join(str(s.get(k) or "") for s in sources for k in ("title", "content", "snippet")))
+    as_str = f"{value:g}" if abs(value) < 1e15 else str(value)
+    if "e" in as_str:  # very large/small numbers: plain digits
+        as_str = f"{value:f}".rstrip("0").rstrip(".")
+    candidates = {as_str}
+    if as_str.isdigit() and len(as_str) > 3:
+        candidates.add(f"{int(as_str):,}")
+    return any(re.search(rf"(?<![\d.,]){re.escape(c)}(?![\d]|[.,]\d)", text) for c in candidates)

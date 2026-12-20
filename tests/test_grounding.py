@@ -44,3 +44,14 @@ def test_unicode_dashes_normalized():
 
 def test_no_sources_means_nothing_to_check():
     assert find_unsupported("It is 99% faster.", []) == []
+
+
+def test_chart_values_must_be_in_sources():
+    from grounding import number_in_sources
+
+    assert number_in_sources(422.0, SOURCES)
+    assert number_in_sources(40.4, SOURCES)
+    assert number_in_sources(24, SOURCES)
+    assert not number_in_sources(6.9, SOURCES)
+    assert not number_in_sources(42, SOURCES)  # "422" must not match 42
+    assert number_in_sources(1200, [{"content": "costs $1,200 per month"}])

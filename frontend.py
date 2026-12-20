@@ -1020,7 +1020,7 @@ tab_preview, tab_plan, tab_evidence, tab_images, tab_export, tab_logs = st.tabs(
     "📝 Preview",
     "🧩 Plan",
     "🔎 Evidence",
-    "🖼️ Images",
+    "🖼️ Visuals",
     "📦 Export",
     "🧾 Logs",
 ])
@@ -1366,47 +1366,57 @@ with tab_evidence:
             </div>
             """, unsafe_allow_html=True)
 
-# ────────── IMAGES ──────────
+# ────────── VISUALS ──────────
 with tab_images:
     specs = out.get("image_specs") or []
     images_dir = blog_base_dir(out) / "images"
+    image_files = sorted(p for p in images_dir.glob("*.png")) if images_dir.exists() else []
 
-    if not specs and not images_dir.exists():
-        st.info("No images were generated for this blog.")
+    if not specs and not image_files:
+        st.info("No visuals for this blog. Diagrams are added only where they help explain something.")
+    elif specs:
+        ok = sum(1 for s in specs if s.get("status") == "ok")
+        st.markdown(f"**{ok} of {len(specs)} planned visual(s) added**")
+        kind_label = {"diagram": "🧭 Diagram (Mermaid)", "chart": "📊 Chart (from source data)", "cover": "🎨 Cover"}
+        for spec in specs:
+            status = spec.get("status", "")
+            badge = '<span class="badge badge-green">added</span>' if status == "ok" else \
+                f'<span class="badge badge-muted">{status or "planned"}</span>'
+            st.markdown(f"""
+            <div class="evidence-card">
+                <div class="ev-title">{kind_label.get(spec.get('kind'), spec.get('kind', ''))} · {spec.get('title', '')}</div>
+                <div class="ev-meta">{badge}</div>
+                <div class="ev-snippet">{spec.get('caption') or spec.get('description', '')}</div>
+            </div>
+            """, unsafe_allow_html=True)
+            png = images_dir / spec.get("filename", "")
+            if status == "ok" and spec.get("filename") and png.exists():
+                st.image(str(png), width="stretch")
+            if spec.get("code"):
+                with st.expander("Mermaid source (edit it at mermaid.live)"):
+                    st.code(spec["code"], language="text")
+            if spec.get("data"):
+                with st.expander("Chart data"):
+                    st.json(spec["data"])
     else:
-        if specs:
-            st.markdown(f"**{len(specs)} image(s) planned**")
-            for spec in specs:
-                st.markdown(f"""
-                <div class="evidence-card">
-                    <div class="ev-title">{spec.get('placeholder','')} · {spec.get('filename','')}</div>
-                    <div class="ev-meta">
-                        <span class="badge badge-muted">alt: {spec.get('alt','')}</span>
-                        <span class="badge badge-muted">size: {spec.get('size','')}</span>
-                        <span class="badge badge-muted">quality: {spec.get('quality','')}</span>
-                    </div>
-                    <div class="ev-snippet">{spec.get('caption','')}</div>
-                </div>
-                """, unsafe_allow_html=True)
+        # a blog loaded from disk: no specs, just show the files
+        cols = st.columns(min(len(image_files), 3))
+        for i, p in enumerate(image_files):
+            with cols[i % 3]:
+                st.image(str(p), caption=p.name, width="stretch")
+            src = p.with_suffix(".mmd")
+            if src.exists():
+                with cols[i % 3].expander("Mermaid source"):
+                    st.code(src.read_text(encoding="utf-8"), language="text")
 
-        if images_dir.exists():
-            files = [p for p in images_dir.iterdir() if p.is_file()]
-            if files:
-                st.markdown("---")
-                st.markdown(f"**{len(files)} image file(s) saved**")
-                cols = st.columns(min(len(files), 3))
-                for i, p in enumerate(sorted(files)):
-                    with cols[i % 3]:
-                        st.image(str(p), caption=p.name, width="stretch")
-
-                z = images_zip(images_dir)
-                if z:
-                    st.download_button(
-                        "⬇️ Download Images (.zip)",
-                        data=z,
-                        file_name="images.zip",
-                        mime="application/zip",
-                    )
+    z = images_zip(images_dir) if image_files else None
+    if z:
+        st.download_button(
+            "⬇️ Download visuals (.zip)",
+            data=z,
+            file_name="visuals.zip",
+            mime="application/zip",
+        )
 
 # ────────── EXPORT ──────────
 with tab_export:

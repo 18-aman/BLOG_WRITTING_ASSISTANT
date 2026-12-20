@@ -17,7 +17,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
 
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import AIMessage, SystemMessage, HumanMessage
 
 import urllib.parse
 import urllib.request
@@ -36,6 +36,7 @@ from pydantic import ValidationError
 
 import citations
 import grounding
+import visuals
 
 # Errors that mean "the model's structured output was malformed": worth a retry.
 _RETRYABLE_STRUCTURED_ERRORS = (GroqBadRequestError, OutputParserException, ValidationError, ValueError)
@@ -52,8 +53,8 @@ logger = logging.getLogger("blogforge")
 #   - All structured-output calls go through _invoke_structured(), which retries
 #     with a corrective nudge on a schema-validation failure.
 #   - max_retries backs off and retries 429 rate-limit errors.
-#   - decide_images returns lightweight specs with an "anchor"; placeholders are
-#     inserted in Python so the model never echoes the whole post.
+#   - Visuals: diagrams are Mermaid code (syntax errors fed back to the model),
+#     charts are drawn from source numbers only; anchors placed in Python.
 #   - Each blog is saved in its own folder: outputs/<slug>-<timestamp>/.
 #   - DEV_CACHE=1 answers repeated LLM and Tavily calls from a local cache.
 # ============================================================
@@ -152,27 +153,41 @@ class BlogMetadata(BaseModel):
     facts_unsupported_remaining: int = 0
 
 
-# ---- Image planning schema ----
-class ImageSpec(BaseModel):
-    placeholder: str = Field(..., description="e.g. [[IMAGE_1]]")
-    filename: str = Field(..., description="Save under images/, e.g. qkv_flow.png")
-    alt: str
-    caption: str
-    prompt: str = Field(..., description="Prompt to send to the image model.")
-    # A short verbatim phrase copied from the blog, marking where the image goes.
+# ---- Visual planning schemas ----
+class VisualSpec(BaseModel):
+    kind: Literal["diagram", "chart"]
+    title: str = Field(..., description="Short title of the visual.")
+    description: str = Field(
+        ...,
+        description="Diagram: every node and connection to draw. Chart: the metric, the items "
+        "compared, and which evidence numbers to use.",
+    )
     anchor: str = Field(
         "",
-        description="A short verbatim phrase (4–10 words) copied EXACTLY from the blog body, "
-        "marking the end of the paragraph this image should appear after.",
+        description="A short verbatim phrase (5–12 words) copied EXACTLY from a body paragraph; "
+        "the visual goes after that paragraph.",
     )
-    size: Literal["1024x1024", "1024x1536", "1536x1024"] = "1024x1024"
-    quality: Literal["low", "medium", "high"] = "medium"
+    alt: str = Field("", description="Alt text describing what the visual shows.")
+    caption: str = Field("", description="One-sentence caption.")
+    evidence_ids: List[int] = Field(default_factory=list, description="Charts: evidence items holding the numbers.")
 
 
-class GlobalImagePlan(BaseModel):
-    # The model only returns the specs now. We build md_with_placeholders in Python,
-    # so the model never has to echo the whole post back (huge token savings).
-    images: List[ImageSpec] = Field(default_factory=list)
+class VisualPlan(BaseModel):
+    visuals: List[VisualSpec] = Field(default_factory=list)
+
+
+class ChartSeries(BaseModel):
+    name: str
+    values: List[float]
+
+
+class ChartData(BaseModel):
+    chart_type: Literal["bar", "barh", "line"] = "bar"
+    title: str
+    x_label: str = ""
+    y_label: str = ""
+    labels: List[str]
+    series: List[ChartSeries]
 
 
 class State(TypedDict):
@@ -251,7 +266,7 @@ def _invoke_structured(
     can fix the specific problem. (429 rate-limit retries are handled lower down
     by the SDK via max_retries.) Defaults to the fast model.
     """
-    runner = (llm or fast_llm).with_structured_output(schema)
+    runner = (llm or fast_llm).with_structured_output(schema, method=config.STRUCTURED_METHOD)
     base_messages = list(messages)
     last_err: Optional[Exception] = None
 
@@ -792,7 +807,7 @@ def regenerate_section(
 # ============================================================
 # 8) Reducer (subgraph)
 #    merge_content -> edit_post -> validate_citations
-#    -> decide_images -> generate_and_place_images
+#    -> plan_visuals -> build_and_place_visuals
 # ============================================================
 def _count_words(text: str) -> int:
     return len(re.findall(r"\b\w+\b", text))
@@ -904,19 +919,13 @@ class FactFixPlan(BaseModel):
 
 FACT_FIX_SYSTEM = """You are a fact checker. Each flagged sentence below contains numbers that appear in NONE of the sources, so they are probably made up.
 
-For every flagged sentence return a fix:
-- If the sources contain the correct figure, rewrite the sentence with the figure from the sources, and keep or add its citation marker like [2].
-- Otherwise rewrite it without the unsupported specifics, keeping its point in qualitative terms ("much smaller", "faster"), never inventing new numbers.
-- If nothing true is left to say, return an empty replacement to delete it.
-{general_knowledge_rule}
+For every flagged sentence return a fix, in this order of preference:
+1. If the sources contain the correct figure, rewrite the sentence with the figure from the sources, and keep or add its citation marker like [2].
+2. Otherwise REWRITE it without the unsupported specifics, keeping its point in qualitative terms ("much smaller", "well under a second", "several"), never inventing new numbers. This is the usual case: keep the sentence's meaning and the flow of the paragraph.
+3. Only if the sentence's whole point is the unsupported number, return an empty replacement to delete it.
+- Exception: if the number is standard technical knowledge, not a claim about the news, products, prices or benchmarks (e.g. "HTTP 404", "O(n²)", "64-bit", "768-dimensional BERT embeddings", "port 443"), return the sentence unchanged.
 Keep the writing style. Use only the sources. Citation markers are numbers in square brackets like [2]; never write URLs.
 """
-
-_GENERAL_KNOWLEDGE_RULE = (
-    "- Exception: if the number is standard technical knowledge, not a claim about the news, "
-    "products or benchmarks (e.g. 'HTTP 404', 'O(n²)', '64-bit', 'port 443'), return the sentence unchanged."
-)
-
 
 def verify_facts(state: State) -> dict:
     mode = state.get("mode", "closed_book")
@@ -937,13 +946,12 @@ def verify_facts(state: State) -> dict:
     source_text = "\n\n".join(
         f"[{s['id']}] {s['title']}\n{(s.get('content') or s.get('snippet') or '')[:1200]}" for s in sources
     )
-    rule = "" if mode == "open_book" else _GENERAL_KNOWLEDGE_RULE
     try:
         plan = _invoke_structured(
             FactFixPlan,
             llm=smart_llm,
             messages=[
-                SystemMessage(content=FACT_FIX_SYSTEM.format(general_knowledge_rule=rule)),
+                SystemMessage(content=FACT_FIX_SYSTEM),
                 HumanMessage(content=f"<sources>\n{source_text}\n</sources>\n\n<flagged>\n{flagged}\n</flagged>"),
             ],
             nudge="Return valid FactFixPlan JSON: a list 'fixes' of {id, replacement}.",
@@ -953,24 +961,30 @@ def verify_facts(state: State) -> dict:
         logger.exception("Fact-fix pass failed; removing flagged sentences instead.")
         fixes = {}
 
-    fixed = removed = 0
+    fixed = removed = kept = 0
     for i, c in enumerate(claims):
         if md.count(c.sentence) != 1:
             continue
         new = fixes.get(i)
-        if new is not None and new == c.sentence and mode != "open_book":
-            continue  # judged standard technical knowledge
+        if new is not None and new == c.sentence:
+            kept += 1  # judged standard technical knowledge (counted, visible in stats)
+            continue
         # Accept a rewrite only if it is itself supported; otherwise delete.
-        if new and not grounding.find_unsupported(new, sources):
+        still_bad = grounding.find_unsupported(new, sources) if new else []
+        if new and not still_bad:
             md = md.replace(c.sentence, new, 1)
             fixed += 1
         else:
+            reason = ("no fix returned" if new is None else "fixer deleted it" if not new
+                      else f"rewrite still unsupported {still_bad[0].numbers}")
+            logger.info("Fact check removed sentence (%s): %s", reason, c.sentence[:120])
             md = md.replace(c.sentence, "", 1)
             removed += 1
 
     md = _tidy(md)
     remaining = len(grounding.find_unsupported(md, sources))
-    stats = {"flagged": len(claims), "fixed": fixed, "removed": removed, "remaining": remaining}
+    stats = {"flagged": len(claims), "fixed": fixed, "removed": removed,
+             "kept_as_general_knowledge": kept, "remaining": remaining}
     logger.info("Fact check: %s", stats)
     return {"merged_md": md, "fact_stats": stats}
 
@@ -986,122 +1000,210 @@ def validate_citations(state: State) -> dict:
     return {"merged_md": md, "citation_stats": report.as_dict(), "references_md": refs}
 
 
-DECIDE_IMAGES_SYSTEM = """You are a technical art director deciding whether diagrams will materially improve comprehension.
+# ---- Visuals: plan -> build (Mermaid diagrams, data charts, optional cover) ----
+PLAN_VISUALS_SYSTEM = """You are a technical art director. Decide which visuals (0–{max_visuals}) would materially help readers understand this blog post.
 
-ADD AN IMAGE ONLY when it replaces something hard to explain in prose:
-- system architecture / data flow with 3+ components
-- a before/after comparison that would take 200+ words
-- a process with branching logic (decision tree, state machine)
-- a performance/benchmark chart
-NOT for decorative illustrations, heading restatements, or screenshots/UI mockups.
-Max 3 images. Zero is fine. For news_roundup: 0 unless a clear architecture diagram.
+KINDS:
+- diagram: architecture or data flow with 3+ components, a multi-step process, a decision tree, a state machine, or a request/response sequence between components.
+- chart: ONLY when the evidence list contains 3+ comparable numbers for the same metric (benchmarks, prices, scores, sizes). At most 1 chart. Put the evidence numbers holding the data in evidence_ids. {chart_rule}
 
-RETURN ONLY a list of image specs (do NOT echo the blog). For each image:
-- placeholder: "[[IMAGE_1]]" / "[[IMAGE_2]]" / "[[IMAGE_3]]" (exact)
-- filename: short snake_case .png (e.g. auth_flow.png)
-- alt, caption
-- anchor: a SHORT verbatim phrase (4–10 words) copied EXACTLY from the blog body, marking the end of the paragraph the image follows. It must exist word-for-word in the blog. Never use the first paragraph.
-- prompt: technical-diagram prompt (NOT a photo). Must specify STYLE ("Clean flat-design technical diagram, dark background #1a1a2e, white and amber #f5a623 labels, minimal sans-serif, no gradients/shadows") and CONTENT (name every node, arrow direction, and label). Flows → size 1536x1024; square diagrams → 1024x1024.
-- size, quality.
-
-Return strictly GlobalImagePlan JSON (a list of images, possibly empty).
+RULES:
+- Never decorative. Zero visuals is a fine answer. Each visual in a different section.
+- anchor: a short phrase (5–12 words) copied EXACTLY, character for character, from a body paragraph — not a heading, not the first paragraph. The visual goes after that paragraph.
+- description: be precise. Diagram: list every node and every connection (with direction) to draw, using only things the post describes. Chart: the metric, the items, and the numbers from the evidence.
+- news_roundup posts: usually 0, unless a post explains an architecture.
 """
+
+DIAGRAM_SYSTEM = """You write Mermaid diagrams for technical blog posts. Output ONLY one ```mermaid code block, nothing else.
+
+Pick the best type: flowchart LR (data flow, architecture), flowchart TD (hierarchies, decision trees with {"..."} diamonds), sequenceDiagram (messages between components), stateDiagram-v2 (states and transitions).
+
+SYNTAX RULES (the renderer rejects anything else):
+- At most 14 nodes. Short labels, at most 6 words.
+- Node ids are simple words without spaces (A, client, db1). ALWAYS put labels in double quotes: A["Label (with parens)"]  B{"Is it cached?"}
+- Edge labels: A -->|"label"| B
+- No HTML, no Markdown, no styling, no classDef, no colors, no comments, no init directives.
+- Show only components and steps the section text actually describes.
+- Keep the layout compact and readable: never a single chain of more than 5 nodes in one direction. Use flowchart TD for long sequences, branch where the process branches, or group related nodes with subgraph.
+"""
+
+CHART_SYSTEM = """You extract chart data from sources. Use ONLY numbers that appear in the source texts, copied exactly (no rounding, no estimates, no unit conversion). Each series needs one value per label. 2–10 labels. If the sources don't hold enough comparable numbers, return an empty labels list."""
+
+
+def _norm_for_search(s: str) -> str:
+    # same-length mapping, so indexes in the normalized text match the original
+    table = str.maketrans({"\u2011": "-", "\u2010": "-", "\u2013": "-", "\u2014": "-",
+                           "\u2019": "'", "\u2018": "'", "\u201c": '"', "\u201d": '"', "\u00a0": " "})
+    return s.translate(table)
 
 
 def _place_placeholders(md: str, specs: List[dict]) -> str:
     """
-    Insert [[IMAGE_N]] placeholders into the markdown using each spec's anchor
-    phrase. If an anchor can't be found, append the placeholder at the end so
-    the image still appears. Done in Python so the LLM never echoes the post.
+    Insert each spec's placeholder after the paragraph containing its anchor
+    phrase (dash/quote differences ignored). If the anchor can't be found, the
+    visual goes at the end of the post. Done in Python so the LLM never has to
+    echo the post back.
     """
     out = md
     for spec in specs:
         placeholder = spec.get("placeholder") or ""
         if not placeholder or placeholder in out:
             continue
-        anchor = (spec.get("anchor") or "").strip()
-        if anchor and anchor in out:
-            pos = out.find(anchor) + len(anchor)
-            para_end = out.find("\n\n", pos)
+        anchor = _norm_for_search((spec.get("anchor") or "").strip())
+        norm = _norm_for_search(out)
+        pos = norm.find(anchor) if anchor else -1
+        if pos != -1:
+            line_start = norm.rfind("\n", 0, pos) + 1
+            if norm[line_start:].startswith("#"):
+                pos = -1  # anchored on a heading: treat as not found
+        if pos != -1:
+            para_end = out.find("\n\n", pos + len(anchor))
             if para_end == -1:
                 para_end = len(out)
             out = out[:para_end] + f"\n\n{placeholder}\n" + out[para_end:]
         else:
+            logger.info("Anchor not found for %s; placing it at the end.", placeholder)
             out = out.rstrip() + f"\n\n{placeholder}\n"
     return out
 
 
-def decide_images(state: State) -> dict:
+def plan_visuals(state: State) -> dict:
     merged_md = state["merged_md"]
     plan = state["plan"]
     assert plan is not None
+    evidence = state.get("evidence", []) or []
+    charts_allowed = state.get("mode") != "closed_book" and bool(evidence)
 
+    evidence_list = "\n".join(f"  [{e.id}] {e.title}: {e.snippet or ''}" for e in evidence) or "  (none)"
     try:
-        image_plan = _invoke_structured(
-            GlobalImagePlan,
+        vplan = _invoke_structured(
+            VisualPlan,
             [
-                SystemMessage(content=DECIDE_IMAGES_SYSTEM),
+                SystemMessage(content=PLAN_VISUALS_SYSTEM.format(
+                    max_visuals=config.MAX_VISUALS,
+                    chart_rule="" if charts_allowed else "Charts are NOT allowed for this post (no sources).",
+                )),
                 HumanMessage(
                     content=(
-                        f"<blog_context>\n"
-                        f"  <topic>{state['topic']}</topic>\n"
-                        f"  <blog_kind>{plan.blog_kind}</blog_kind>\n"
-                        f"  <audience>{plan.audience}</audience>\n"
-                        f"</blog_context>\n\n"
-                        f"<task>Review the blog below. Decide which diagrams (0–3) genuinely "
-                        f"aid comprehension. Return GlobalImagePlan with one spec per image, "
-                        f"each carrying an exact anchor phrase from the blog. Do NOT echo the "
-                        f"blog text back.</task>\n\n"
-                        f"<blog_markdown>\n{merged_md}\n</blog_markdown>"
+                        f"<blog_kind>{plan.blog_kind}</blog_kind>\n<audience>{plan.audience}</audience>\n\n"
+                        f"<evidence>\n{evidence_list}\n</evidence>\n\n<post>\n{merged_md}\n</post>"
                     )
                 ),
             ],
-            nudge="Your previous output was rejected by schema validation. Return a valid "
-                  "GlobalImagePlan: a list named 'images', each with placeholder, filename, "
-                  "alt, caption, prompt, anchor, and valid size/quality enum values.",
+            nudge="Return valid VisualPlan JSON: a list 'visuals' of {kind, title, description, "
+                  "anchor, alt, caption, evidence_ids}. kind is 'diagram' or 'chart'.",
         )
+        chosen = vplan.visuals
     except Exception:
-        # Images are optional: never lose a finished blog because of them.
-        logger.exception("Image planning failed; publishing without images.")
-        return {"md_with_placeholders": merged_md, "image_specs": []}
+        # Visuals are optional: never lose a finished blog because of them.
+        logger.exception("Visual planning failed; publishing without visuals.")
+        chosen = []
 
-    specs = [img.model_dump() for img in image_plan.images]
-    md_with_placeholders = _place_placeholders(merged_md, specs)
+    specs: List[dict] = []
+    charts = 0
+    for v in chosen:
+        if len(specs) >= config.MAX_VISUALS:
+            break
+        if v.kind == "chart":
+            if not charts_allowed or charts >= 1:
+                continue
+            charts += 1
+        n = len(specs) + 1
+        spec = v.model_dump()
+        spec.update(
+            placeholder=f"[[VISUAL_{n}]]",
+            filename=f"{v.kind}_{n}_{_safe_slug(v.title)[:40]}.png",
+            status="planned",
+        )
+        specs.append(spec)
 
-    return {
-        "md_with_placeholders": md_with_placeholders,
-        "image_specs": specs,
-    }
+    return {"md_with_placeholders": _place_placeholders(merged_md, specs), "image_specs": specs}
 
 
-def _gemini_generate_image_bytes(prompt: str, max_retries: int = 3) -> bytes:
-    """
-    Free image generation via Pollinations — no API key, no billing.
-    Drop-in replacement for the Gemini call. Returns raw PNG bytes.
-    (Kept the original name so the rest of the pipeline is unchanged.)
-    """
-    encoded = urllib.parse.quote(prompt, safe="")
-    url = (
-        f"https://image.pollinations.ai/prompt/{encoded}"
-        f"?width=1024&height=1024&nologo=true"
-    )
+def _section_containing(md: str, anchor: str) -> str:
+    """The ## section the anchor is in (context for the diagram writer)."""
+    norm, a = _norm_for_search(md), _norm_for_search(anchor or "")
+    pos = norm.find(a) if a else -1
+    if pos == -1:
+        return ""
+    start = md.rfind("\n## ", 0, pos)
+    end = md.find("\n## ", pos)
+    return md[start + 1 if start != -1 else 0 : end if end != -1 else len(md)][:6000]
 
-    last_error = None
-    for attempt in range(max_retries):
+
+def build_diagram(spec: dict, context: str, max_attempts: int = 3) -> Tuple[str, bytes]:
+    """LLM writes Mermaid; syntax errors are fed back for a fix. Returns (code, png)."""
+    messages = [
+        SystemMessage(content=DIAGRAM_SYSTEM),
+        HumanMessage(
+            content=(
+                f"<diagram>\n  <title>{spec['title']}</title>\n  <what_to_draw>{spec['description']}</what_to_draw>\n</diagram>\n\n"
+                f"<section_text>\n{context or '(not available)'}\n</section_text>"
+            )
+        ),
+    ]
+    last_err: Optional[Exception] = None
+    for attempt in range(max_attempts):
+        reply = smart_llm.invoke(messages).content
+        code = visuals.extract_mermaid(reply)
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                ct = resp.headers.get("Content-Type", "")
-                data = resp.read()
-            if data and ct.startswith("image"):
-                return data
-            raise RuntimeError(f"non-image response (content-type: {ct})")
-        except Exception as e:
-            last_error = e
-            if attempt < max_retries - 1:
-                time.sleep(2 ** attempt)  # backoff
+            svg = visuals.check_mermaid(code)
+            ratio = visuals.aspect_ratio(svg)
+            if (ratio > 5 or ratio < 0.3) and attempt < max_attempts - 1:
+                # renders as a thin strip: ask for a more compact layout
+                shape = "very wide and flat" if ratio > 5 else "very tall and narrow"
+                logger.info("Mermaid attempt %d layout is %s (%.1f); asking for a re-layout.", attempt + 1, shape, ratio)
+                messages += [
+                    AIMessage(content=reply),
+                    HumanMessage(content=f"That diagram renders {shape} (width/height = {ratio:.1f}) and is hard to read. "
+                                         "Rearrange it into a compact layout (switch direction, branch, or use subgraphs). "
+                                         "Return the ```mermaid block only."),
+                ]
+                continue
+            return code, visuals.render_mermaid_png(code, width=visuals.png_width_for(svg))
+        except visuals.DiagramError as e:
+            last_err = e
+            logger.info("Mermaid attempt %d rejected: %s", attempt + 1, str(e)[:160])
+            messages += [
+                AIMessage(content=reply),
+                HumanMessage(content=f"The renderer rejected that diagram with this error:\n{e}\n"
+                                     f"Fix it and return the corrected ```mermaid block only."),
+            ]
+    raise RuntimeError(f"Mermaid still invalid after {max_attempts} attempts: {last_err}")
 
-    raise RuntimeError(f"Image generation failed after {max_retries} attempts: {last_error}")
+
+def build_chart(spec: dict, evidence: List[EvidenceItem], path: Path) -> dict:
+    """LLM extracts numbers from sources; every value must be in a source."""
+    picked = [e for e in evidence if e.id in set(spec.get("evidence_ids") or [])] or evidence[:6]
+    sources = [e.model_dump() for e in picked]
+    source_text = "\n\n".join(f"[{e.id}] {e.title}\n{(e.content or e.snippet or '')[:1200]}" for e in picked)
+    data = _invoke_structured(
+        ChartData,
+        llm=smart_llm,
+        messages=[
+            SystemMessage(content=CHART_SYSTEM),
+            HumanMessage(content=f"<chart>{spec['title']}: {spec['description']}</chart>\n\n<sources>\n{source_text}\n</sources>"),
+        ],
+        nudge="Return valid ChartData JSON with labels and series (name, values).",
+    )
+    if len(data.labels) < 2 or not data.series:
+        raise ValueError("not enough data in the sources for a chart")
+    for s in data.series:
+        if len(s.values) != len(data.labels):
+            raise ValueError(f"series {s.name!r} has {len(s.values)} values for {len(data.labels)} labels")
+        for v in s.values:
+            if not grounding.number_in_sources(v, sources):
+                raise ValueError(f"value {v:g} is not in the sources")
+    visuals.render_chart_png(
+        path,
+        chart_type=data.chart_type,
+        title=data.title,
+        labels=data.labels,
+        series=[s.model_dump() for s in data.series],
+        x_label=data.x_label,
+        y_label=data.y_label,
+    )
+    return data.model_dump()
 
 
 def _safe_slug(title: str) -> str:
@@ -1133,81 +1235,73 @@ def _quality_stats(state: State) -> dict:
     }
 
 
-def generate_and_place_images(state: State) -> dict:
+def build_and_place_visuals(state: State) -> dict:
     plan = state["plan"]
     assert plan is not None
 
     md = state.get("md_with_placeholders") or state["merged_md"]
-    image_specs = state.get("image_specs", []) or []
+    specs = [dict(s) for s in (state.get("image_specs") or [])]
+    evidence = state.get("evidence", []) or []
     references = (state.get("references_md") or "").strip()
 
-    def _with_refs(text: str) -> str:
-        # References always go last, after any image appended at the end.
-        return text.rstrip() + ("\n\n" + references + "\n" if references else "\n")
-
-    # Compute metadata
-    word_count = _count_words(md)
-    reading_time = max(1, round(word_count / 200))
-    section_count = len([line for line in md.splitlines() if line.startswith("## ")])
-    has_code = "```" in md
-
     out_dir = new_output_dir(plan.blog_title)
-
-    if not image_specs:
-        md = _with_refs(md)
-        (out_dir / config.BLOG_FILENAME).write_text(md, encoding="utf-8")
-        metadata = BlogMetadata(
-            word_count=word_count,
-            reading_time_minutes=reading_time,
-            section_count=section_count,
-            has_code=has_code,
-            has_images=False,
-            generated_at=date.today().isoformat(),
-            **_quality_stats(state),
-        )
-        return {"final": md, "metadata": metadata.model_dump(), "output_dir": str(out_dir)}
-
     # Markdown links stay relative (images/x.png), so the folder is portable.
     images_dir = out_dir / "images"
-    images_dir.mkdir(exist_ok=True)
 
-    images_placed = 0
-    for spec in image_specs:
-        placeholder = spec["placeholder"]
-        filename = spec["filename"]
-        out_path = images_dir / filename
+    placed = 0
+    for spec in specs:
+        path = images_dir / spec["filename"]
+        try:
+            images_dir.mkdir(exist_ok=True)
+            if spec["kind"] == "diagram":
+                code, png = build_diagram(spec, _section_containing(md, spec.get("anchor", "")))
+                path.write_bytes(png)
+                path.with_suffix(".mmd").write_text(code, encoding="utf-8")  # editable source
+                spec["code"] = code
+            else:
+                spec["data"] = build_chart(spec, evidence, path)
+            img_md = f"![{spec.get('alt') or spec['title']}](images/{spec['filename']})"
+            if spec.get("caption"):
+                img_md += f"\n*{spec['caption']}*"
+            md = md.replace(spec["placeholder"], img_md)
+            spec["status"] = "ok"
+            placed += 1
+        except Exception as e:
+            # Leave a failed visual out of the post; the reason shows in the UI.
+            logger.warning("Visual %s (%s) skipped: %s", spec["placeholder"], spec["kind"], e)
+            md = md.replace(f"\n\n{spec['placeholder']}\n", "\n").replace(spec["placeholder"], "")
+            spec["status"] = f"skipped: {str(e)[:200]}"
 
-        if not out_path.exists():
-            try:
-                img_bytes = _gemini_generate_image_bytes(spec["prompt"])
-                out_path.write_bytes(img_bytes)
-            except Exception as e:
-                prompt_block = (
-                    f"> **[IMAGE GENERATION FAILED]** {spec.get('caption','')}\n>\n"
-                    f"> **Alt:** {spec.get('alt','')}\n>\n"
-                    f"> **Prompt:** {spec.get('prompt','')}\n>\n"
-                    f"> **Error:** {e}\n"
-                )
-                md = md.replace(placeholder, prompt_block)
-                continue
+    if config.COVER_IMAGE == "pollinations":
+        try:
+            images_dir.mkdir(exist_ok=True)
+            prompt = (
+                f"Editorial cover illustration for a technology blog post titled '{plan.blog_title}'. "
+                "Abstract, minimal, flat vector style, soft colors. No text, no letters, no logos."
+            )
+            (images_dir / "cover.png").write_bytes(visuals.pollinations_image(prompt))
+            title_end = md.find("\n", md.find("# ")) + 1
+            md = md[:title_end] + f"\n![Cover image](images/cover.png)\n" + md[title_end:]
+            specs.insert(0, {"kind": "cover", "title": "Cover", "filename": "cover.png", "status": "ok",
+                             "caption": "Decorative cover", "description": prompt})
+            placed += 1
+        except Exception as e:
+            logger.warning("Cover image skipped: %s", e)
 
-        img_md = f"![{spec['alt']}](images/{filename})\n*{spec['caption']}*"
-        md = md.replace(placeholder, img_md)
-        images_placed += 1
-
-    md = _with_refs(md)
+    md = _tidy(md).rstrip() + ("\n\n" + references + "\n" if references else "\n")
     (out_dir / config.BLOG_FILENAME).write_text(md, encoding="utf-8")
 
+    word_count = _count_words(md)
     metadata = BlogMetadata(
         word_count=word_count,
-        reading_time_minutes=reading_time,
-        section_count=section_count,
-        has_code=has_code,
-        has_images=images_placed > 0,
+        reading_time_minutes=max(1, round(word_count / 200)),
+        section_count=len([line for line in md.splitlines() if line.startswith("## ")]),
+        has_code="```" in md,
+        has_images=placed > 0,
         generated_at=date.today().isoformat(),
         **_quality_stats(state),
     )
-    return {"final": md, "metadata": metadata.model_dump(), "output_dir": str(out_dir)}
+    return {"final": md, "metadata": metadata.model_dump(), "output_dir": str(out_dir), "image_specs": specs}
 
 
 # build reducer subgraph
@@ -1216,15 +1310,15 @@ reducer_graph.add_node("merge_content", merge_content)
 reducer_graph.add_node("edit_post", edit_post)
 reducer_graph.add_node("verify_facts", verify_facts)
 reducer_graph.add_node("validate_citations", validate_citations)
-reducer_graph.add_node("decide_images", decide_images)
-reducer_graph.add_node("generate_and_place_images", generate_and_place_images)
+reducer_graph.add_node("plan_visuals", plan_visuals)
+reducer_graph.add_node("build_and_place_visuals", build_and_place_visuals)
 reducer_graph.add_edge(START, "merge_content")
 reducer_graph.add_edge("merge_content", "edit_post")
 reducer_graph.add_edge("edit_post", "verify_facts")
 reducer_graph.add_edge("verify_facts", "validate_citations")
-reducer_graph.add_edge("validate_citations", "decide_images")
-reducer_graph.add_edge("decide_images", "generate_and_place_images")
-reducer_graph.add_edge("generate_and_place_images", END)
+reducer_graph.add_edge("validate_citations", "plan_visuals")
+reducer_graph.add_edge("plan_visuals", "build_and_place_visuals")
+reducer_graph.add_edge("build_and_place_visuals", END)
 reducer_subgraph = reducer_graph.compile()
 
 # -----------------------------
