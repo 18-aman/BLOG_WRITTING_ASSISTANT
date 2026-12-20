@@ -16,12 +16,11 @@ import streamlit as st
 # Import your compiled LangGraph app
 # ─────────────────────────────────────────────
 from backend import app, regenerate_section
+import config
 
-# How many writer workers may run in parallel. Groq's free tier has a tight
-# tokens-per-minute limit, so fanning out 6–8 sections at once trips
-# rate_limit_exceeded. Serialize (1) on the free tier; bump to 2 once you trim
-# prompts / upgrade tier.
-MAX_CONCURRENCY = 1
+# How many writer workers may run in parallel (MAX_CONCURRENCY in .env).
+# Free tiers have tight tokens-per-minute limits: keep 1 there.
+MAX_CONCURRENCY = config.MAX_CONCURRENCY
 
 # ─────────────────────────────────────────────
 # Page config — must be first Streamlit call
@@ -511,6 +510,21 @@ def safe_slug(title: str) -> str:
     return s or "blog"
 
 
+def blog_base_dir(out: Optional[Dict[str, Any]]) -> Path:
+    """Folder the current blog lives in; its images are in <folder>/images."""
+    if out and out.get("output_dir"):
+        return Path(out["output_dir"])
+    return Path(".")
+
+
+def save_blog(out: Dict[str, Any]) -> None:
+    """Write the current blog text back to its blog.md, so rewrites survive a restart.
+    Only for blogs in the outputs/ layout (never overwrite other .md files)."""
+    target = blog_base_dir(out) / config.BLOG_FILENAME
+    if out.get("final") and target.exists():
+        target.write_text(out["final"], encoding="utf-8")
+
+
 def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -518,7 +532,8 @@ def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:
         if images_dir.exists() and images_dir.is_dir():
             for p in images_dir.rglob("*"):
                 if p.is_file():
-                    z.write(p, arcname=str(p))
+                    # keep the images/ prefix so the .md's relative links work
+                    z.write(p, arcname=str(Path("images") / p.relative_to(images_dir)))
     return buf.getvalue()
 
 
@@ -529,58 +544,55 @@ def images_zip(images_dir: Path) -> Optional[bytes]:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
         for p in images_dir.rglob("*"):
             if p.is_file():
-                z.write(p, arcname=str(p))
+                z.write(p, arcname=str(p.relative_to(images_dir)))
     return buf.getvalue()
 
 
 def try_stream(
     graph_app,
     inputs: Dict[str, Any],
-    config: Optional[Dict[str, Any]] = None,
+    run_config: Optional[Dict[str, Any]] = None,
 ) -> Iterator[Tuple[str, Any]]:
     """
     Stream the graph ONCE in 'updates' mode, accumulating each node's output
     into a running state dict. Yields ('updates', step) for live UI, then
-    ('final', accumulated_state).
-
-    Only falls back to a single invoke() if streaming fails BEFORE producing
-    anything (e.g. an old langgraph that can't stream). A failure mid-pipeline
-    (rate limit, schema error, etc.) is re-raised so it surfaces once — we never
-    re-run the whole graph, which would double token usage and re-hit limits.
+    ('final', accumulated_state). Errors (rate limit, schema error, ...) are
+    raised once; the graph is never re-run.
     """
     current: Dict[str, Any] = dict(inputs)
-    started = False
-    try:
-        for step in graph_app.stream(inputs, stream_mode="updates", config=config):
-            started = True
-            yield ("updates", step)
-            if isinstance(step, dict):
-                for node_out in step.values():
-                    if isinstance(node_out, dict):
-                        current.update(node_out)
-    except Exception:
-        if started:
-            # Already mid-run — don't double the work / re-hit the rate limit.
-            raise
-        # stream() failed before producing anything: fall back once.
-        out = graph_app.invoke(inputs, config=config)
-        yield ("final", out)
-        return
+    for step in graph_app.stream(inputs, stream_mode="updates", config=run_config):
+        yield ("updates", step)
+        if isinstance(step, dict):
+            for node_out in step.values():
+                if isinstance(node_out, dict):
+                    _merge_update(current, node_out)
 
-    if current.get("final"):
-        yield ("final", current)
-    else:
-        out = graph_app.invoke(inputs, config=config)
-        yield ("final", out)
+    # Never re-run the graph here: a second run would double token usage and
+    # re-hit the rate limit. If there's no final output, say so.
+    if not current.get("final"):
+        raise RuntimeError("The pipeline finished without producing a blog.")
+    yield ("final", current)
+
+
+def _merge_update(state: Dict[str, Any], update: Dict[str, Any]) -> None:
+    """Apply one node's update. 'sections' is appended (each worker sends one
+    section), mirroring the operator.add reducer in the backend State."""
+    for k, v in update.items():
+        if k == "sections" and isinstance(v, list):
+            existing = {tid for tid, _ in state.get("sections") or []}
+            state["sections"] = list(state.get("sections") or []) + [
+                s for s in v if s[0] not in existing
+            ]
+        else:
+            state[k] = v
 
 
 def extract_latest_state(current_state: Dict[str, Any], step_payload: Any) -> Dict[str, Any]:
     if isinstance(step_payload, dict):
         if len(step_payload) == 1 and isinstance(next(iter(step_payload.values())), dict):
-            inner = next(iter(step_payload.values()))
-            current_state.update(inner)
+            _merge_update(current_state, next(iter(step_payload.values())))
         else:
-            current_state.update(step_payload)
+            _merge_update(current_state, step_payload)
     return current_state
 
 
@@ -591,12 +603,14 @@ _MD_IMG_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<src>[^)]+)\)")
 _CAPTION_LINE_RE = re.compile(r"^\*(?P<cap>.+)\*$")
 
 
-def _resolve_image_path(src: str) -> Path:
-    src = src.strip().lstrip("./")
-    return Path(src).resolve()
+def _resolve_image_path(src: str, base_dir: Path) -> Path:
+    src = src.strip()
+    if src.startswith("./"):
+        src = src[2:]
+    return (base_dir / src).resolve()
 
 
-def render_markdown_with_local_images(md: str):
+def render_markdown_with_local_images(md: str, base_dir: Path = Path(".")):
     matches = list(_MD_IMG_RE.finditer(md))
     if not matches:
         st.markdown(md, unsafe_allow_html=False)
@@ -638,11 +652,11 @@ def render_markdown_with_local_images(md: str):
                     parts[i + 1] = ("md", rest)
 
         if src.startswith("http://") or src.startswith("https://"):
-            st.image(src, caption=caption or (alt or None), use_container_width=True)
+            st.image(src, caption=caption or (alt or None), width="stretch")
         else:
-            img_path = _resolve_image_path(src)
+            img_path = _resolve_image_path(src, base_dir)
             if img_path.exists():
-                st.image(str(img_path), caption=caption or (alt or None), use_container_width=True)
+                st.image(str(img_path), caption=caption or (alt or None), width="stretch")
             else:
                 st.warning(f"Image not found: `{src}`")
         i += 1
@@ -652,8 +666,13 @@ def render_markdown_with_local_images(md: str):
 # Past blogs helpers
 # ─────────────────────────────────────────────
 def list_past_blogs() -> List[Path]:
-    cwd = Path(".")
-    files = [p for p in cwd.glob("*.md") if p.is_file()]
+    # New layout: outputs/<slug>-<timestamp>/blog.md
+    files = [p for p in config.OUTPUT_DIR.glob(f"*/{config.BLOG_FILENAME}") if p.is_file()]
+    # Older blogs were saved as <slug>.md in the project root.
+    files += [
+        p for p in config.PROJECT_ROOT.glob("*.md")
+        if p.is_file() and p.name.lower() not in {"readme.md", "claude.md"}
+    ]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files
 
@@ -765,7 +784,7 @@ with st.sidebar:
     )
     as_of = st.date_input("As-of date", value=date.today(), help="Research will be anchored to this date.")
 
-    run_btn = st.button("🚀 Generate Blog", type="primary", use_container_width=True)
+    run_btn = st.button("🚀 Generate Blog", type="primary", width="stretch")
 
     # ── Past blogs ──
     st.divider()
@@ -787,6 +806,8 @@ with st.sidebar:
                 label = f"{title[:42]}{'…' if len(title) > 42 else ''}"
             except Exception:
                 label = p.stem
+            if label in file_by_label:  # same title twice: add the date to tell them apart
+                label = f"{label} · {p.parent.name[-15:]}"
             options.append(label)
             file_by_label[label] = p
 
@@ -800,7 +821,7 @@ with st.sidebar:
 
         col_load, col_del = st.columns([2, 1])
         with col_load:
-            if st.button("📂 Load", use_container_width=True):
+            if st.button("📂 Load", width="stretch"):
                 if selected_md_file:
                     md_text = read_md_file(selected_md_file)
                     st.session_state["last_out"] = {
@@ -808,6 +829,7 @@ with st.sidebar:
                         "evidence": [],
                         "image_specs": [],
                         "final": md_text,
+                        "output_dir": str(selected_md_file.parent),
                         "metadata": {
                             "word_count": _count_words_approx(md_text),
                             "reading_time_minutes": _reading_time(md_text),
@@ -864,6 +886,7 @@ if run_btn:
         "image_specs": [],
         "final": "",
         "metadata": None,
+        "output_dir": "",
     }
 
     # Throttle parallel workers so Groq's TPM limit isn't blown by the fanout.
@@ -889,13 +912,19 @@ if run_btn:
             cols[1].metric("Queries", len(state.get("queries") or []))
             cols[2].metric("Evidence", len(state.get("evidence") or []))
             sections_done = len(state.get("sections") or [])
-            total_tasks = len((state.get("plan") or {}).get("tasks", [])) if isinstance(state.get("plan"), dict) else 0
+            plan_val = state.get("plan")
+            if hasattr(plan_val, "tasks"):
+                total_tasks = len(plan_val.tasks)
+            elif isinstance(plan_val, dict):
+                total_tasks = len(plan_val.get("tasks", []))
+            else:
+                total_tasks = 0
             cols[3].metric("Sections", f"{sections_done}/{total_tasks}" if total_tasks else sections_done)
 
     _render_live(None, done_nodes, current_state)
 
     try:
-        for kind, payload in try_stream(app, inputs, config=run_config):
+        for kind, payload in try_stream(app, inputs, run_config=run_config):
             if kind in ("updates", "values"):
                 node_name = None
                 if isinstance(payload, dict) and len(payload) == 1 and isinstance(next(iter(payload.values())), dict):
@@ -964,6 +993,9 @@ word_count    = metadata.get("word_count") or _count_words_approx(final_md)
 reading_time  = metadata.get("reading_time_minutes") or _reading_time(final_md)
 section_count = metadata.get("section_count") or len([l for l in final_md.splitlines() if l.startswith("## ")])
 evidence_count = len(out.get("evidence") or [])
+sources_cited = metadata.get("sources_cited")
+facts_fixed = (metadata.get("facts_fixed") or 0) + (metadata.get("facts_removed") or 0)
+sources_label = f"{sources_cited}/{evidence_count}" if sources_cited is not None and evidence_count else str(evidence_count)
 has_code = metadata.get("has_code", "```" in final_md)
 has_images = metadata.get("has_images", "![" in final_md)
 
@@ -974,7 +1006,8 @@ st.markdown(f"""
   <div class="stat-card"><div class="stat-val">{word_count:,}</div><div class="stat-lbl">Words</div></div>
   <div class="stat-card"><div class="stat-val">{reading_time}</div><div class="stat-lbl">Min read</div></div>
   <div class="stat-card"><div class="stat-val">{section_count}</div><div class="stat-lbl">Sections</div></div>
-  <div class="stat-card"><div class="stat-val">{evidence_count}</div><div class="stat-lbl">Sources</div></div>
+  <div class="stat-card"><div class="stat-val">{sources_label}</div><div class="stat-lbl">Sources cited</div></div>
+  <div class="stat-card"><div class="stat-val">{facts_fixed}</div><div class="stat-lbl">Facts fixed</div></div>
   <div class="stat-card"><div class="stat-val">{"✓" if has_code else "—"}</div><div class="stat-lbl">Code</div></div>
   <div class="stat-card"><div class="stat-val">{"✓" if has_images else "—"}</div><div class="stat-lbl">Images</div></div>
 </div>
@@ -1065,11 +1098,16 @@ with tab_preview:
 
             if is_intro:
                 st.markdown('<div class="preview-wrap">', unsafe_allow_html=True)
-                render_markdown_with_local_images(sec["full"])
+                render_markdown_with_local_images(sec["full"], blog_base_dir(out))
                 st.markdown('</div>', unsafe_allow_html=True)
                 continue
 
             heading_text = heading.lstrip("#").strip()
+            if heading_text.lower() == "references":
+                st.markdown('<div class="preview-wrap">', unsafe_allow_html=True)
+                render_markdown_with_local_images(sec["full"], blog_base_dir(out))
+                st.markdown('</div>', unsafe_allow_html=True)
+                continue
             task_match = find_task_for_heading(heading_text, tasks)
             task_id = task_match["id"] if task_match else f"sec_{idx}"
 
@@ -1107,10 +1145,10 @@ with tab_preview:
                         "🔁 Regenerate Section",
                         key=f"run_regen_{idx}_{task_id}",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 with col_cancel:
-                    if st.button("✕ Cancel", key=f"cancel_{idx}_{task_id}", use_container_width=True):
+                    if st.button("✕ Cancel", key=f"cancel_{idx}_{task_id}", width="stretch"):
                         st.session_state["regen_open"] = None
                         st.rerun()
 
@@ -1125,7 +1163,7 @@ with tab_preview:
                             label_visibility="collapsed",
                         )
                         if selected_version != "— current —" and st.button(
-                            "⏪ Restore", key=f"restore_{idx}_{task_id}", use_container_width=True
+                            "⏪ Restore", key=f"restore_{idx}_{task_id}", width="stretch"
                         ):
                             restore_md = next(
                                 (h["md"] for h in history if h["label"] == selected_version), None
@@ -1140,6 +1178,7 @@ with tab_preview:
                                 new_final = reassemble_sections(updated_sections)
                                 out_copy = dict(st.session_state["last_out"])
                                 out_copy["final"] = new_final
+                                save_blog(out_copy)
                                 st.session_state["last_out"] = out_copy
                                 st.session_state["regen_open"] = None
                                 st.rerun()
@@ -1217,6 +1256,7 @@ with tab_preview:
                                 out_copy["metadata"]["word_count"] = wc
                                 out_copy["metadata"]["reading_time_minutes"] = max(1, round(wc / 200))
                             out_copy["sections_rewritten"] = out_copy.get("sections_rewritten", 0) + 1
+                            save_blog(out_copy)
                             st.session_state["last_out"] = out_copy
                             st.session_state["regen_open"] = None
                             st.rerun()
@@ -1225,7 +1265,7 @@ with tab_preview:
                             st.error(f"Regeneration failed: {e}")
 
             st.markdown('<div class="preview-wrap" style="border-top:none;border-radius:0 0 10px 10px;padding-top:12px;">', unsafe_allow_html=True)
-            render_markdown_with_local_images(sec["full"])
+            render_markdown_with_local_images(sec["full"], blog_base_dir(out))
             st.markdown('</div>', unsafe_allow_html=True)
 
         total_rewrites = sum(len(v) for v in st.session_state["regen_history"].values())
@@ -1306,6 +1346,8 @@ with tab_evidence:
             if hasattr(e, "model_dump"):
                 e = e.model_dump()
             title    = e.get("title") or "Untitled"
+            if e.get("id") is not None:
+                title = f"[{e['id']}] {title}"
             url      = e.get("url") or ""
             pub      = e.get("published_at") or ""
             source   = e.get("source") or ""
@@ -1327,7 +1369,7 @@ with tab_evidence:
 # ────────── IMAGES ──────────
 with tab_images:
     specs = out.get("image_specs") or []
-    images_dir = Path("images")
+    images_dir = blog_base_dir(out) / "images"
 
     if not specs and not images_dir.exists():
         st.info("No images were generated for this blog.")
@@ -1355,7 +1397,7 @@ with tab_images:
                 cols = st.columns(min(len(files), 3))
                 for i, p in enumerate(sorted(files)):
                     with cols[i % 3]:
-                        st.image(str(p), caption=p.name, use_container_width=True)
+                        st.image(str(p), caption=p.name, width="stretch")
 
                 z = images_zip(images_dir)
                 if z:
@@ -1385,16 +1427,16 @@ with tab_export:
                 data=final_md.encode("utf-8"),
                 file_name=md_filename,
                 mime="text/markdown",
-                use_container_width=True,
+                width="stretch",
             )
         with col2:
-            bundle = bundle_zip(final_md, md_filename, Path("images"))
+            bundle = bundle_zip(final_md, md_filename, blog_base_dir(out) / "images")
             st.download_button(
                 "📦 Full Bundle (.zip)",
                 data=bundle,
                 file_name=f"{safe_slug(blog_title)}_bundle.zip",
                 mime="application/zip",
-                use_container_width=True,
+                width="stretch",
             )
 
         st.markdown("### Copy Raw Markdown")

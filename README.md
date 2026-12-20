@@ -1,6 +1,6 @@
 # 📝 BlogForge
 
-**BlogForge** is an AI-powered blog writing assistant built using **LangGraph**, **LangChain**, **Groq Llama 3.3 70B**, **Tavily Search**, and **Streamlit**. It automatically researches a topic, plans the content structure, generates section-wise blogs, and assembles them into a complete article through a multi-agent workflow.
+**BlogForge** is an AI-powered blog writing assistant built using **LangGraph**, **LangChain**, **Groq (gpt-oss-120b / gpt-oss-20b)**, **Tavily Search**, and **Streamlit**. It automatically researches a topic, plans the content structure, generates section-wise blogs, and assembles them into a complete article through a multi-agent workflow.
 
 ---
 
@@ -9,10 +9,13 @@
 - 🔍 Automated web research with Tavily Search
 - 🧠 Multi-agent workflow powered by LangGraph
 - 📋 Intelligent blog planning
-- ✍️ High-quality content generation using Groq Llama 3.3 70B
+- ✍️ Two-tier models: a fast model for routing and filtering, a stronger one for planning and writing
 - ⚡ Real-time generation pipeline tracking
 - 🔄 Section-wise rewrite support
-- 📚 Evidence collection and citation support
+- 📚 Evidence collection with numbered citations and an auto-built References section
+- 🛡️ Citation validation: links to anything that is not a gathered source are removed
+- 🔢 Fact check: numbers that appear in no source are flagged and corrected or removed
+- ✏️ Editor pass that removes repetition and filler across sections
 - 🎨 Interactive Streamlit interface
 - 📝 Complete blog generation from a single topic
 
@@ -31,7 +34,8 @@
 - Streamlit
 
 ### LLM
-- Llama 3.3 70B Versatile
+- `openai/gpt-oss-120b` (planner and writers) and `openai/gpt-oss-20b` (router, research filter, image planning) on Groq
+- Swappable: any LangChain provider can be set in `.env` (see `.env.example`)
 
 ---
 
@@ -40,11 +44,16 @@
 ```text
 BLOG-WRITTING_ASSISTANT/
 │
-├── frontend.py
-├── backend.py
+├── frontend.py         # Streamlit UI
+├── backend.py          # LangGraph pipeline
+├── config.py           # models, concurrency, cache and output settings
 ├── requirements.txt
-├── .gitignore
+├── .env.example
 ├── README.md
+├── outputs/            # generated blogs (one folder per blog, git-ignored)
+│   └── <slug>-<timestamp>/
+│       ├── blog.md
+│       └── images/
 └── screenshots/
     ├── home_page.png
     ├── generation_pipeline.png
@@ -60,7 +69,7 @@ BLOG-WRITTING_ASSISTANT/
 
 ```bash
 git clone https://github.com/18-aman/BLOG_WRITTING_ASSISTANT.git
-cd blogforge
+cd BLOG_WRITTING_ASSISTANT
 ```
 
 ### Create Virtual Environment
@@ -93,12 +102,21 @@ pip install -r requirements.txt
 
 ## 🔑 Environment Variables
 
-Create a `.env` file and add your API keys:
+Copy `.env.example` to `.env` and add your API keys:
 
 ```env
 GROQ_API_KEY=your_groq_api_key
 TAVILY_API_KEY=your_tavily_api_key
 ```
+
+Optional settings in `.env`:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `FAST_MODEL` | `openai/gpt-oss-20b` | Router, research filter, image planning |
+| `SMART_MODEL` | `openai/gpt-oss-120b` | Planner, section writers, rewrites |
+| `MAX_CONCURRENCY` | `1` | Section writers running at once (raise on a paid plan) |
+| `DEV_CACHE` | `0` | `1` caches LLM and search responses locally to save quota while developing |
 
 ---
 
@@ -116,15 +134,28 @@ http://localhost:8501
 
 ---
 
+## 🧪 Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests cover citation validation, fact checking and the editor's safety rules. They need no API keys.
+
+---
+
 ## 🔄 Workflow
 
 1. User enters a blog topic.
 2. Router agent determines the execution strategy.
 3. Research agent gathers relevant information.
 4. Planner creates the blog outline.
-5. Writer agents generate section-wise content.
-6. The assembler combines all sections into the final blog.
-7. Users can rewrite individual sections if required.
+5. Writer agents generate section-wise content, citing sources by number.
+6. The editor removes repetition; the fact checker fixes numbers no source supports.
+7. Citations are validated and turned into links; a References section is added.
+8. The assembler adds images and saves the final blog.
+9. Users can rewrite individual sections if required.
 
 ---
 
@@ -186,7 +217,7 @@ pip install -r requirements.txt
 - 📄 PDF export support
 - 📑 Word document export
 - 🎨 Multiple writing styles
-- 🖼️ AI image generation
+- 🖼️ Accurate diagrams generated as Mermaid code
 - 🌐 Deployment on Streamlit Cloud
 - 💾 Persistent chat memory
 - 📚 Blog templates and customization

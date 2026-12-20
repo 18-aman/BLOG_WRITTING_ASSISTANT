@@ -8,3 +8,6 @@ env/
 .streamlit/secrets.toml
 .DS_Store
 Thumbs.db
+# Generated output and local caches
+outputs/
+.cache/

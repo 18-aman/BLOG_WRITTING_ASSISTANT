@@ -1,24 +1,28 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import operator
 import os
 import re
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import TypedDict, List, Optional, Literal, Annotated
+from typing import TypedDict, List, Optional, Literal, Annotated, Tuple
 
 from pydantic import BaseModel, Field, field_validator
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
 
-from langchain_groq import ChatGroq
+from langchain.chat_models import init_chat_model
 from langchain_core.messages import SystemMessage, HumanMessage
-from dotenv import load_dotenv
 
 import urllib.parse
 import urllib.request
+
+import config  # loads .env
 
 # Groq raises BadRequestError (HTTP 400) when a structured-output tool call
 # fails its server-side JSON-schema validation. Import it so we can retry.
@@ -27,22 +31,31 @@ try:
 except Exception:  # pragma: no cover - fallback if SDK layout changes
     GroqBadRequestError = Exception  # type: ignore
 
-load_dotenv()
+from langchain_core.exceptions import OutputParserException
+from pydantic import ValidationError
+
+import citations
+import grounding
+
+# Errors that mean "the model's structured output was malformed": worth a retry.
+_RETRYABLE_STRUCTURED_ERRORS = (GroqBadRequestError, OutputParserException, ValidationError, ValueError)
+
+logger = logging.getLogger("blogforge")
 
 # ============================================================
 # Blog Writer (Router → (Research?) → Orchestrator → Workers → ReducerWithImages)
 #
-# Fixes in this version:
-#   - Task.bullets no longer carries a hard min/max in the JSON schema sent to
-#     Groq (which caused 400 "minimum 3 items required" crashes). A Pydantic
-#     validator normalizes the list to 3–6 items client-side instead.
+#   - Two model tiers (config.FAST_MODEL / config.SMART_MODEL): cheap fast model
+#     for routing/filtering/image planning, stronger model for planning/writing.
+#   - Task.bullets carries no min/max in the JSON schema (small models violate
+#     them and cause 400s); a Pydantic validator normalizes to 3–6 client-side.
 #   - All structured-output calls go through _invoke_structured(), which retries
-#     once with a corrective nudge on a Groq schema-validation failure.
-#   - llm has max_retries=6 so 429 rate-limit errors are backed off and retried
-#     (honoring Groq's Retry-After) instead of crashing the run.
-#   - System prompts trimmed to cut per-call token cost (helps the free-tier TPM).
-#   - decide_images no longer makes the model regurgitate the whole post; it
-#     returns lightweight specs with an "anchor", placeholders inserted in Python.
+#     with a corrective nudge on a schema-validation failure.
+#   - max_retries backs off and retries 429 rate-limit errors.
+#   - decide_images returns lightweight specs with an "anchor"; placeholders are
+#     inserted in Python so the model never echoes the whole post.
+#   - Each blog is saved in its own folder: outputs/<slug>-<timestamp>/.
+#   - DEV_CACHE=1 answers repeated LLM and Tavily calls from a local cache.
 # ============================================================
 
 
@@ -66,6 +79,10 @@ class Task(BaseModel):
     requires_research: bool = False
     requires_citations: bool = False
     requires_code: bool = False
+    evidence_ids: List[int] = Field(
+        default_factory=list,
+        description="Numbers of the evidence items this section should draw on. Empty if none.",
+    )
 
     @field_validator("bullets")
     @classmethod
@@ -90,10 +107,12 @@ class Plan(BaseModel):
 
 
 class EvidenceItem(BaseModel):
+    id: Optional[int] = None          # citation number, assigned in Python: [1], [2], ...
     title: str
     url: str
     published_at: Optional[str] = None
-    snippet: Optional[str] = None
+    snippet: Optional[str] = None     # one key sentence (shown in the UI)
+    content: Optional[str] = None     # longer page extract (given to the writers)
     source: Optional[str] = None
 
 
@@ -105,8 +124,16 @@ class RouterDecision(BaseModel):
     max_results_per_query: int = Field(5)
 
 
-class EvidencePack(BaseModel):
-    evidence: List[EvidenceItem] = Field(default_factory=list)
+# The research filter may only KEEP or DROP results Tavily actually returned:
+# it picks by number and never writes URLs, so it cannot invent a source.
+class KeptSource(BaseModel):
+    n: int = Field(..., description="The [n] number of a raw result to keep.")
+    published_at: Optional[str] = Field(None, description="ISO YYYY-MM-DD if reliably known, else null.")
+    key_point: str = Field("", description="The single most informative sentence, max 140 chars.")
+
+
+class SourceSelection(BaseModel):
+    keep: List[KeptSource] = Field(default_factory=list)
 
 
 class BlogMetadata(BaseModel):
@@ -116,6 +143,13 @@ class BlogMetadata(BaseModel):
     has_code: bool = False
     has_images: bool = False
     generated_at: str = ""
+    sources_cited: int = 0
+    links_removed: int = 0      # links the writers made up that were not in the sources
+    editor_edits: int = 0
+    facts_flagged: int = 0               # sentences with numbers no source contains
+    facts_fixed: int = 0
+    facts_removed: int = 0
+    facts_unsupported_remaining: int = 0
 
 
 # ---- Image planning schema ----
@@ -154,6 +188,7 @@ class State(TypedDict):
     # recency
     as_of: str
     recency_days: int
+    max_results_per_query: int
 
     # workers
     sections: Annotated[List[tuple[int, str]], operator.add]
@@ -165,39 +200,74 @@ class State(TypedDict):
 
     final: str
 
+    # quality passes
+    editor_edits: int
+    citation_stats: dict  # {"cited": [...ids], "links_removed": n, "invalid_ids": n}
+    fact_stats: dict      # {"flagged", "fixed", "removed", "remaining"}
+    references_md: str
+
     metadata: Optional[dict]  # BlogMetadata dict
+
+    # where the blog was saved, e.g. outputs/how_btrees_work-20261220-153000
+    output_dir: str
 
 
 # -----------------------------
 # 2) LLM
 # -----------------------------
-# max_retries=6: when Groq returns a 429 (free-tier TPM limit), the SDK waits out
-# the Retry-After and retries instead of crashing the run.
-llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
-    max_retries=6,
-)
+def _make_llm(model: str):
+    kwargs: dict = {"max_retries": config.LLM_MAX_RETRIES}
+    if config.REASONING_EFFORT:
+        kwargs["reasoning_effort"] = config.REASONING_EFFORT
+    return init_chat_model(model, model_provider=config.LLM_PROVIDER, **kwargs)
 
 
-def _invoke_structured(schema, messages, *, nudge: Optional[str] = None, retries: int = 3):
+# max_retries: on a 429 (tokens-per-minute limit) the SDK waits out the
+# Retry-After and retries instead of crashing the run.
+fast_llm = _make_llm(config.FAST_MODEL)    # router, research filter, image planning
+smart_llm = _make_llm(config.SMART_MODEL)  # planner, section writers, rewrites
+
+if config.DEV_CACHE:
+    from langchain_core.globals import set_llm_cache
+    from langchain_community.cache import SQLiteCache
+
+    config.CACHE_DIR.mkdir(exist_ok=True)
+    set_llm_cache(SQLiteCache(database_path=str(config.CACHE_DIR / "llm_cache.db")))
+    logger.info("DEV_CACHE on: LLM responses are cached in %s", config.CACHE_DIR)
+
+
+def _invoke_structured(
+    schema,
+    messages,
+    *,
+    llm=None,
+    nudge: Optional[str] = None,
+    retries: int = 3,
+):
     """
-    Call llm.with_structured_output(schema), retrying on Groq's server-side
-    schema-validation 400s. On retry we append a corrective HumanMessage so the
-    model gets a chance to fix the specific problem. (429 rate-limit retries are
-    handled lower down by the SDK via max_retries.)
+    Call llm.with_structured_output(schema), retrying when the output fails
+    schema validation (Groq's server-side 400, or client-side parsing). On retry
+    we append a corrective message that includes the actual error, so the model
+    can fix the specific problem. (429 rate-limit retries are handled lower down
+    by the SDK via max_retries.) Defaults to the fast model.
     """
-    runner = llm.with_structured_output(schema)
+    runner = (llm or fast_llm).with_structured_output(schema)
     base_messages = list(messages)
     last_err: Optional[Exception] = None
 
     for attempt in range(retries):
+        msgs = base_messages
+        if attempt > 0:
+            fix = nudge or f"Your previous output was rejected. Return valid {schema.__name__} JSON."
+            msgs = base_messages + [HumanMessage(content=f"{fix}\nError was: {str(last_err)[:400]}")]
         try:
-            return runner.invoke(
-                base_messages if attempt == 0 or not nudge
-                else base_messages + [HumanMessage(content=nudge)]
-            )
-        except GroqBadRequestError as e:  # type: ignore
+            result = runner.invoke(msgs)
+            if result is None:  # some providers return None when parsing fails
+                raise ValueError("model returned no structured output")
+            return result
+        except _RETRYABLE_STRUCTURED_ERRORS as e:  # type: ignore
             last_err = e
+            logger.warning("%s attempt %d failed: %s", schema.__name__, attempt + 1, str(e)[:200])
             time.sleep(0.5 * (attempt + 1))
 
     raise last_err if last_err else RuntimeError("structured call failed")
@@ -243,6 +313,7 @@ def router_node(state: State) -> dict:
         "mode": decision.mode,
         "queries": decision.queries,
         "recency_days": recency_days,
+        "max_results_per_query": max(3, min(int(decision.max_results_per_query or 5), 6)),
     }
 
 
@@ -253,120 +324,191 @@ def route_next(state: State) -> str:
 # -----------------------------
 # 4) Research (Tavily)
 # -----------------------------
-def _tavily_search(query: str, max_results: int = 5) -> List[dict]:
+def _tavily_cache_path(query: str, max_results: int, topic: str, time_range: Optional[str]) -> Path:
+    key = hashlib.sha256(f"{query}|{max_results}|{topic}|{time_range}".encode("utf-8")).hexdigest()[:24]
+    return config.CACHE_DIR / "tavily" / f"{key}.json"
+
+
+def _tavily_search(
+    query: str,
+    max_results: int = 5,
+    *,
+    topic: str = "general",
+    time_range: Optional[str] = None,
+) -> List[dict]:
+    """
+    topic="news" makes Tavily return publish dates and recent articles;
+    time_range ("day" | "week" | "month" | "year") filters on Tavily's side.
+    search_depth="advanced" returns the most relevant chunks of each page.
+    """
     if not os.getenv("TAVILY_API_KEY"):
+        logger.warning("TAVILY_API_KEY is not set; skipping web research.")
         return []
+
+    cache_path = _tavily_cache_path(query, max_results, topic, time_range)
+    if config.DEV_CACHE and cache_path.exists():
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+
     try:
-        # Try new langchain_tavily package first, fall back to community
-        try:
-            from langchain_tavily import TavilySearch  # type: ignore
-            tool = TavilySearch(max_results=max_results)
-            results = tool.invoke({"query": query})
-            if isinstance(results, dict):
-                results = results.get("results", [])
-        except ImportError:
-            from langchain_community.tools.tavily_search import TavilySearchResults  # type: ignore
-            tool = TavilySearchResults(max_results=max_results)
-            results = tool.invoke({"query": query})
+        from langchain_tavily import TavilySearch  # type: ignore
+
+        kwargs: dict = {"max_results": max_results, "topic": topic, "search_depth": "advanced"}
+        if time_range:
+            kwargs["time_range"] = time_range
+        results = TavilySearch(**kwargs).invoke({"query": query})
+        if isinstance(results, dict):
+            results = results.get("results", [])
 
         out: List[dict] = []
         for r in results or []:
-            snippet = r.get("content") or r.get("snippet") or ""
+            content = (r.get("content") or r.get("snippet") or "").strip()
+            url = r.get("url") or ""
             out.append(
                 {
-                    "title": (r.get("title") or "")[:120],
-                    "url": r.get("url") or "",
-                    "snippet": snippet[:300],
+                    "title": (r.get("title") or "")[:160],
+                    "url": url,
+                    "content": content[:1200],
                     "published_at": r.get("published_date") or r.get("published_at"),
-                    "source": r.get("source"),
+                    "source": r.get("source") or urllib.parse.urlparse(url).netloc.removeprefix("www."),
                 }
             )
+        if config.DEV_CACHE:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(out), encoding="utf-8")
         return out
     except Exception:
+        # Don't fail the whole blog on one bad query, but make it visible.
+        logger.exception("Tavily search failed for query %r", query)
         return []
 
 
 def _iso_to_date(s: Optional[str]) -> Optional[date]:
+    """Accepts ISO dates and Tavily's RFC-2822 style ('Mon, 14 Dec 2026 10:00:00 GMT')."""
     if not s:
         return None
     try:
         return date.fromisoformat(s[:10])
     except Exception:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        return parsedate_to_datetime(s).date()
+    except Exception:
         return None
 
 
-RESEARCH_SYSTEM = """You are a research quality filter for a technical blog pipeline. Take noisy web results and return only high-signal EvidenceItems worth citing.
+RESEARCH_SYSTEM = """You are a research quality filter for a technical blog pipeline. You get numbered web results. Choose the ones worth citing.
 
-INCLUDE (in this priority): official docs/changelogs/release notes; papers/preprints (arXiv, ACL, NeurIPS); primary announcements (company engineering blogs, official press); reputable tech publications (The Verge, Wired, TechCrunch, InfoQ, ACM Queue); pages with a parseable date AND relevant content.
+KEEP (in this priority): official docs/changelogs/release notes; papers/preprints; primary announcements (company engineering blogs, official press); reputable tech publications; pages whose text is specific and on-topic.
 
-EXCLUDE (silently): SEO-farm/thin content; no URL; duplicate URLs (keep first); off-topic snippets; paywalls with no useful snippet.
+DROP: SEO-farm/thin content; off-topic results; near-duplicates of a better result; pages whose text has no concrete facts.
 
-SNIPPET: extract the single most informative sentence (≤140 chars); no marketing language; if garbage, neutrally describe what the page covers.
+For each result you keep return:
+- n: its number exactly as given (you can only choose from the list; never invent sources)
+- published_at: ISO YYYY-MM-DD only if the date is given or clearly stated in the text, else null. Never guess.
+- key_point: the single most informative sentence from its text (max 140 chars), no marketing language.
 
-DATE: normalize to ISO YYYY-MM-DD only if reliably inferable; else published_at=null. Never guess.
+Keep at most 12. Order them best first.
 """
 
 
 def research_node(state: State) -> dict:
+    mode = state.get("mode", "hybrid")
     queries = (state.get("queries") or [])[:8]  # cap queries
+    per_query = int(state.get("max_results_per_query") or 4)
+
+    if mode == "open_book":
+        # news search returns publish dates; "week"/"month" filters at the source
+        topic, time_range = "news", ("week" if int(state.get("recency_days", 7)) <= 7 else "month")
+    else:
+        topic, time_range = "general", None
+
     raw: List[dict] = []
     for q in queries:
-        raw.extend(_tavily_search(q, max_results=4))  # 4 per query max
+        raw.extend(_tavily_search(q, max_results=per_query, topic=topic, time_range=time_range))
 
-    if not raw:
+    # Deduplicate by URL before sending to the LLM
+    seen_urls: set = set()
+    candidates: List[dict] = []
+    for r in raw:
+        key = citations.normalize_url(r.get("url", ""))
+        if key and key not in seen_urls and r.get("content"):
+            seen_urls.add(key)
+            candidates.append(r)
+    candidates = candidates[:20]
+
+    if not candidates:
+        logger.warning("Research found no usable results for %d queries.", len(queries))
         return {"evidence": []}
 
-    # Deduplicate by URL before sending to LLM
-    seen_urls: set = set()
-    deduped_raw: List[dict] = []
-    for r in raw:
-        url = r.get("url", "")
-        if url and url not in seen_urls:
-            seen_urls.add(url)
-            deduped_raw.append(r)
+    listing = "\n\n".join(
+        f"[{i}] {r['title']}\n    url: {r['url']}\n    date: {r.get('published_at') or 'unknown'}\n"
+        f"    text: {r['content'][:400]}"
+        for i, r in enumerate(candidates, start=1)
+    )
 
-    # Cap at 15 results and format compactly
-    trimmed = deduped_raw[:15]
-    compact_raw = [
-        {
-            "title": r["title"][:100],
-            "url": r["url"],
-            "snippet": r["snippet"][:250],
-            "published_at": r.get("published_at"),
-            "source": r.get("source", ""),
-        }
-        for r in trimmed
-    ]
-
-    pack = _invoke_structured(
-        EvidencePack,
+    selection = _invoke_structured(
+        SourceSelection,
         [
             SystemMessage(content=RESEARCH_SYSTEM),
             HumanMessage(
                 content=(
-                    f"<research_context>\n"
-                    f"  <as_of>{state['as_of']}</as_of>\n"
-                    f"  <recency_days>{state['recency_days']}</recency_days>\n"
-                    f"</research_context>\n\n"
-                    f"<raw_results>\n{compact_raw}\n</raw_results>"
+                    f"<topic>{state['topic']}</topic>\n<as_of>{state['as_of']}</as_of>\n\n"
+                    f"<results>\n{listing}\n</results>"
                 )
             ),
         ],
-        nudge="Your previous output was rejected by schema validation. "
-              "Return a valid EvidencePack: a list of evidence items, each with a "
-              "title and url at minimum.",
+        nudge="Return valid SourceSelection JSON: a list 'keep' of objects with n (a result "
+              "number from the list), published_at (YYYY-MM-DD or null) and key_point.",
     )
 
-    dedup: dict = {}
-    for e in pack.evidence:
-        if e.url:
-            dedup[e.url] = e
-    evidence = list(dedup.values())
+    cutoff = None
+    if mode == "open_book":
+        cutoff = date.fromisoformat(state["as_of"]) - timedelta(days=int(state["recency_days"]))
 
-    if state.get("mode") == "open_book":
-        as_of = date.fromisoformat(state["as_of"])
-        cutoff = as_of - timedelta(days=int(state["recency_days"]))
-        evidence = [e for e in evidence if (d := _iso_to_date(e.published_at)) and d >= cutoff]
+    evidence: List[EvidenceItem] = []
+    used: set = set()
+    for k in selection.keep:
+        if not (1 <= k.n <= len(candidates)) or k.n in used:
+            continue  # the model can only pick real results
+        used.add(k.n)
+        r = candidates[k.n - 1]
+        pub = _iso_to_date(r.get("published_at")) or _iso_to_date(k.published_at)
+        # Drop items that are dated and too old. Undated items are kept and
+        # shown as "date unknown": dropping them emptied whole news blogs.
+        if cutoff and pub and pub < cutoff:
+            continue
+        evidence.append(
+            EvidenceItem(
+                title=r["title"],
+                url=r["url"],
+                published_at=pub.isoformat() if pub else None,
+                snippet=(k.key_point or r["content"][:200]).strip(),
+                content=r["content"],
+                source=r.get("source"),
+            )
+        )
+        if len(evidence) >= 12:
+            break
+
+    # Fallback: if the filter kept nothing, use the top raw results rather
+    # than letting the writers work with no sources at all.
+    if not evidence:
+        logger.warning("Research filter kept no sources; falling back to top raw results.")
+        for r in candidates[:6]:
+            pub = _iso_to_date(r.get("published_at"))
+            if cutoff and pub and pub < cutoff:
+                continue
+            evidence.append(
+                EvidenceItem(
+                    title=r["title"], url=r["url"], published_at=pub.isoformat() if pub else None,
+                    snippet=r["content"][:200], content=r["content"], source=r.get("source"),
+                )
+            )
+
+    for i, e in enumerate(evidence, start=1):
+        e.id = i  # the citation numbers writers will use
 
     return {"evidence": evidence}
 
@@ -374,25 +516,36 @@ def research_node(state: State) -> dict:
 # -----------------------------
 # 5) Orchestrator (Plan)
 # -----------------------------
-ORCH_SYSTEM = """You are the editorial director of a technical blog pipeline. Produce the master outline (6–8 tasks) that parallel workers will write.
+ORCH_SYSTEM = """You are the editorial director of a technical blog pipeline. Produce the master outline (6–8 tasks) that parallel writers will write. Each writer only sees its own task plus this outline, so make each task self-contained and non-overlapping.
 
-STRUCTURE (adapt names to topic):
-1. INTRO (150–200w): hook with a problem/stat/question; state what the reader gains; create tension, don't summarize.
-2–6. BODY (200–450w each): one focused idea per section; escalate foundational → advanced.
-Optional N-1. PRACTICAL/CODE (250–400w): a runnable example or step-by-step.
-N. CONCLUSION (150–200w): synthesize; end with a call to action or open question.
+STRUCTURE:
+1. Opening (150–200w): hook with a problem/stat/question; state what the reader gains; create tension, don't summarize.
+2–6. Body (200–450w each): one focused idea per section; escalate foundational → advanced; no two sections cover the same point.
+Optional N-1. Practical/code (250–400w): a runnable example or step-by-step.
+N. Closing (150–200w): synthesize; end with a call to action or open question.
 
-BULLET COUNT (HARD RULE): every task MUST have 3–6 bullets, never fewer than 3. If you only have 2, split one or add an edge-case/example bullet.
+SECTION TITLES (HARD RULE): titles are the final, reader-facing headings that will appear in the published post. Specific and descriptive, 3–9 words. NEVER include structural labels or instructions: no "Intro", "Introduction –", "Body", "Section 2", "Conclusion –", "Hook the reader". Good: "Why Full Table Scans Stop Scaling". Bad: "Intro – Hook the reader with the indexing problem".
 
+BULLET COUNT (HARD RULE): every task MUST have 3–6 bullets, never fewer than 3.
 BULLET QUALITY: bullets are writing cues (mini-instructions), not headings. Good: "Explain why naive concatenation in a loop is O(n²) and show the fix." Bad: "Performance."
+
+EVIDENCE: evidence items are numbered [1], [2], ... For every section that states facts, news, numbers or benchmarks, set evidence_ids to the numbers it should use and set requires_citations=true. Spread the evidence so each relevant item is used by at least one section. Never plan a claim that no evidence supports in open_book/hybrid mode.
 
 TITLE/SEO: blog_title specific and benefit-driven, 50–70 chars, no clickbait. meta_description 140–155 chars with the primary keyword. seo_keywords: 6–10 head + long-tail terms.
 
 MODES:
-- closed_book: first-principles bullets, no evidence.
-- hybrid: mark tool/model/benchmark sections requires_research=True, requires_citations=True.
-- open_book: blog_kind MUST be "news_roundup"; each body section = one news item (summarize → significance → open questions); flag evidence gaps; no how-to sections.
+- closed_book: first-principles bullets, no evidence, evidence_ids empty.
+- hybrid: mark tool/model/benchmark sections requires_research=True, requires_citations=True, with evidence_ids.
+- open_book: blog_kind MUST be "news_roundup"; each body section = one news item backed by its evidence_ids (summarize → significance → open questions); no how-to sections. If evidence is thin, plan fewer sections rather than inventing items.
 """
+
+
+def _format_evidence_for_planner(evidence: List[EvidenceItem]) -> str:
+    return "\n".join(
+        f"  [{e.id}] {e.title} | {e.published_at or 'date unknown'} | {e.source or ''}\n"
+        f"       {e.snippet or '(no summary)'}"
+        for e in evidence
+    ) or "  (none)"
 
 
 def orchestrator_node(state: State) -> dict:
@@ -401,15 +554,10 @@ def orchestrator_node(state: State) -> dict:
 
     forced_kind = "news_roundup" if mode == "open_book" else None
 
-    evidence_formatted = "\n".join(
-        f"  [{i+1}] {e.title} | {e.published_at or 'date:unknown'} | {e.url}\n"
-        f"       Snippet: {e.snippet or '(none)'}"
-        for i, e in enumerate(evidence[:16])
-    ) or "  (none)"
-
     plan = _invoke_structured(
         Plan,
-        [
+        llm=smart_llm,
+        messages=[
             SystemMessage(content=ORCH_SYSTEM),
             HumanMessage(
                 content=(
@@ -420,7 +568,7 @@ def orchestrator_node(state: State) -> dict:
                     f"  <recency_days>{state['recency_days']}</recency_days>\n"
                     f"  {'<force_kind>news_roundup</force_kind>' if forced_kind else ''}\n"
                     f"</request>\n\n"
-                    f"<evidence>\n{evidence_formatted}\n</evidence>"
+                    f"<evidence>\n{_format_evidence_for_planner(evidence)}\n</evidence>"
                 )
             ),
         ],
@@ -431,6 +579,11 @@ def orchestrator_node(state: State) -> dict:
     )
     if forced_kind:
         plan.blog_kind = "news_roundup"
+
+    # Keep only evidence ids that exist.
+    valid_ids = {e.id for e in evidence}
+    for t in plan.tasks:
+        t.evidence_ids = [i for i in t.evidence_ids if i in valid_ids]
 
     return {"plan": plan}
 
@@ -460,43 +613,71 @@ def fanout(state: State):
 # -----------------------------
 # 7) Worker
 # -----------------------------
-WORKER_SYSTEM = """You are a senior technical writer for a technically literate audience. Human voice, not chatbot summary.
+WORKER_SYSTEM = """You are a senior technical writer for a technically literate audience. Write like a knowledgeable human, not a chatbot.
 
-OUTPUT: First line is exactly "## <Section Title>". Pure Markdown — no HTML, no preamble, no sign-off, no closing "---".
+OUTPUT: First line is exactly "## <Section Title>" using the given title. Pure Markdown — no HTML, no preamble, no sign-off, no closing "---".
 
 WRITING:
-- Never open with "In this section…". Open with a fact, question, or concrete example.
-- Weave the writing cues into flowing prose; don't dump them as a bullet list unless a list is genuinely right (steps, comparison table).
-- Active voice. Speak to the reader ("you'll notice", "try running this").
+- Open with a fact, a question, or a concrete example — never with a summary of what the section covers.
+- Weave the writing cues into flowing prose; use a list only when it is genuinely right (steps, a comparison table).
+- Active voice. Address the reader directly when it helps ("try running this", "you can check this with...").
 - Concrete over abstract: "this turns an O(n) loop into O(n²)", not "this hurts performance".
 - Hit the target word count within ±15%.
+- Your section is one part of a larger post (see <outline>). Cover ONLY your section's goal; don't re-introduce the topic or repeat what other sections cover. Don't refer to other sections ("as we saw above", "in the next section").
+
+AVOID these filler phrases entirely: "In this section", "you'll notice", "it's worth noting", "In today's fast-paced world", "delve", "game-changer", "revolutionize", "In conclusion", "Let's dive in", "landscape", "ever-evolving".
 
 CODE: Always tag the language (```python, ```bash). Minimal, runnable snippets. Add code only when it aids understanding.
 
 CITATIONS:
-- open_book: never state a specific event/release/figure unless it's in the evidence; append [Source](URL) for supported claims; if a cue has no evidence, say so in one sentence.
-- hybrid (requires_citations=true): cite evidence URLs for external benchmarks/stats; evergreen explanation needs none.
-- closed_book: no citations.
+- Sources are numbered in <evidence>. Cite by number in square brackets right after the claim: "... 40% faster [2]." or "[1][3]".
+- NEVER write URLs or Markdown links yourself, and never write "[Source: ...]". Only numbers from <evidence>.
+- open_book / hybrid: state a specific event, release, number or benchmark ONLY if it appears in the evidence text, and cite it. If the evidence doesn't cover a writing cue, skip that cue — don't fill the gap with general claims.
+- NUMBERS (HARD RULE): every specific figure — parameter counts, percentages, scores, prices, latencies, dates, context sizes — must be copied exactly from the evidence text and cited in the same sentence. If the evidence gives no figure, describe it qualitatively ("much smaller", "faster"). Never estimate, round up, or recall figures from memory. A post with fewer numbers is better than one with invented numbers.
+- closed_book or no evidence: write no citations at all.
 
 NEWS ROUNDUP (blog_kind=news_roundup): no tutorials. Per item: what happened → why it matters → what to watch next.
 """
+
+
+def _evidence_for_task(task: Task, evidence: List[EvidenceItem], mode: str) -> List[EvidenceItem]:
+    """The sources a writer sees: the ones the planner assigned, else the top few."""
+    if mode == "closed_book" or not evidence:
+        return []
+    picked = [e for e in evidence if e.id in set(task.evidence_ids)]
+    if not picked and (task.requires_citations or task.requires_research or mode == "open_book"):
+        picked = evidence[:4]
+    return picked[:6]
+
+
+def _format_evidence_for_writer(evidence: List[EvidenceItem]) -> str:
+    return "\n\n".join(
+        f"[{e.id}] {e.title} ({e.source or 'unknown source'}, {e.published_at or 'date unknown'})\n"
+        f"{(e.content or e.snippet or '').strip()[:1200]}"
+        for e in evidence
+    )
+
+
+def _format_outline(plan: Plan, current_id: int) -> str:
+    return "\n".join(
+        f"  {'>> ' if t.id == current_id else '   '}{t.title} — {t.goal}"
+        for t in plan.tasks
+    )
 
 
 def worker_node(payload: dict) -> dict:
     task = Task(**payload["task"])
     plan = Plan(**payload["plan"])
     evidence = [EvidenceItem(**e) for e in payload.get("evidence", [])]
+    mode = payload.get("mode") or "closed_book"
 
     bullets_text = "\n- " + "\n- ".join(task.bullets)
-    # Trim evidence per worker to keep each parallel request light on tokens.
-    evidence_text = "\n".join(
-        f"- {e.title} | {e.url} | {e.published_at or 'date:unknown'}"
-        for e in evidence[:8]
-    )
+    my_evidence = _evidence_for_task(task, evidence, mode)
+    evidence_text = _format_evidence_for_writer(my_evidence)
 
     constraints_text = "\n".join(f"  • {c}" for c in plan.constraints) or "  (none)"
 
-    section_md = llm.invoke(
+    section_md = smart_llm.invoke(
         [
             SystemMessage(content=WORKER_SYSTEM),
             HumanMessage(
@@ -506,10 +687,11 @@ def worker_node(payload: dict) -> dict:
                     f"  <audience>{plan.audience}</audience>\n"
                     f"  <tone>{plan.tone}</tone>\n"
                     f"  <blog_kind>{plan.blog_kind}</blog_kind>\n"
-                    f"  <mode>{payload.get('mode')}</mode>\n"
+                    f"  <mode>{mode}</mode>\n"
                     f"  <as_of>{payload.get('as_of')}</as_of>\n"
                     f"  <constraints>\n{constraints_text}\n  </constraints>\n"
                     f"</blog_context>\n\n"
+                    f"<outline>  (>> marks your section)\n{_format_outline(plan, task.id)}\n</outline>\n\n"
                     f"<section_spec>\n"
                     f"  <title>{task.title}</title>\n"
                     f"  <goal>{task.goal}</goal>\n"
@@ -518,7 +700,7 @@ def worker_node(payload: dict) -> dict:
                     f"  <requires_citations>{task.requires_citations}</requires_citations>\n"
                     f"  <writing_cues>\n{bullets_text}\n  </writing_cues>\n"
                     f"</section_spec>\n\n"
-                    f"<evidence>\n{evidence_text or '  (none — closed_book mode)'}\n</evidence>"
+                    f"<evidence>\n{evidence_text or '(none — write no citations)'}\n</evidence>"
                 )
             ),
         ]
@@ -534,9 +716,13 @@ def worker_node(payload: dict) -> dict:
 REGEN_WORKER_SYSTEM = """You are a senior editor doing a targeted rewrite of ONE section of a blog post.
 
 PROCESS (don't output steps 1–2):
-1. Silently diagnose the top 3 weaknesses of the original (too abstract, passive voice, heading-restatement opener, incomplete code, padded/too long).
+1. Silently diagnose the top 3 weaknesses of the original (too abstract, passive voice, heading-restatement opener, incomplete code, padded/too long, filler phrases).
 2. If editor instructions are given, follow them precisely — they override word-count and everything else. Otherwise, fix the weaknesses.
-3. Write the new section applying: active voice; specific over abstract; no filler; opener is NOT a restatement of the heading; flowing prose (no unmotivated bullet lists); code blocks tagged with a language; preserve ALL existing [text](url) citation links unless told to remove them.
+3. Write the new section applying: active voice; specific over abstract; no filler; opener is NOT a restatement of the heading; flowing prose (no unmotivated bullet lists); code blocks tagged with a language.
+
+CITATIONS: sources are numbered in <evidence>. Keep the original's citations: wherever it has a link like [[2]](url) or [2], cite [2] in the same place. Cite new claims by number only, e.g. [3]. Never write URLs, Markdown links or "[Source: ...]" yourself. State specific facts/numbers only if the evidence supports them.
+
+AVOID filler: "In this section", "you'll notice", "it's worth noting", "delve", "game-changer", "In conclusion".
 
 OUTPUT: Only the section Markdown. First line exactly "## <Section Title>" (keep the title unless the editor asked to change it). No preamble, no sign-off. Match target word count ±15% unless the editor said otherwise.
 """
@@ -555,19 +741,21 @@ def regenerate_section(
 ) -> str:
     """
     Regenerate a single section without running the full graph.
-    Returns the new section markdown string.
+    Returns the new section markdown string (citations already validated).
     """
     task_obj = Task(**task)
     plan_obj = Plan(**plan)
     evidence_objs = [EvidenceItem(**e) for e in evidence]
+    # Older evidence may lack ids: number by position, as the original run did.
+    for i, e in enumerate(evidence_objs, start=1):
+        if e.id is None:
+            e.id = i
 
     bullets_text = "\n- " + "\n- ".join(task_obj.bullets)
-    evidence_text = "\n".join(
-        f"- {e.title} | {e.url} | {e.published_at or 'date:unknown'}"
-        for e in evidence_objs[:12]
-    )
+    regen_evidence = [] if mode == "closed_book" else evidence_objs[:12]
+    evidence_text = _format_evidence_for_writer(regen_evidence)
 
-    new_section_md = llm.invoke(
+    new_section_md = smart_llm.invoke(
         [
             SystemMessage(content=REGEN_WORKER_SYSTEM),
             HumanMessage(
@@ -587,7 +775,7 @@ def regenerate_section(
                     f"  <requires_citations>{task_obj.requires_citations}</requires_citations>\n"
                     f"  <original_writing_cues>\n{bullets_text}\n  </original_writing_cues>\n"
                     f"</section_spec>\n\n"
-                    f"<evidence>\n{evidence_text or '  (none)'}\n</evidence>\n\n"
+                    f"<evidence>\n{evidence_text or '(none — write no citations)'}\n</evidence>\n\n"
                     f"<original_section>\n{original_section_md}\n</original_section>\n\n"
                     f"<editor_instructions>\n"
                     f"{extra_instructions.strip() if extra_instructions.strip() else '(none — diagnose weaknesses and improve overall quality)'}\n"
@@ -597,12 +785,14 @@ def regenerate_section(
         ]
     ).content.strip()
 
-    return new_section_md
+    validated, _ = citations.apply_citations(new_section_md, [e.model_dump() for e in evidence_objs])
+    return validated
 
 
 # ============================================================
-# 8) ReducerWithImages (subgraph)
-#    merge_content -> decide_images -> generate_and_place_images
+# 8) Reducer (subgraph)
+#    merge_content -> edit_post -> validate_citations
+#    -> decide_images -> generate_and_place_images
 # ============================================================
 def _count_words(text: str) -> int:
     return len(re.findall(r"\b\w+\b", text))
@@ -616,6 +806,184 @@ def merge_content(state: State) -> dict:
     body = "\n\n".join(ordered_sections).strip()
     merged_md = f"# {plan.blog_title}\n\n{body}\n"
     return {"merged_md": merged_md}
+
+
+# ---- Editor pass ----
+class Edit(BaseModel):
+    find: str = Field(..., description="Exact text copied verbatim from the post (one sentence or phrase).")
+    replace: str = Field(..., description="The improved text.")
+    reason: str = Field("", description="Very short reason.")
+
+
+class EditPlan(BaseModel):
+    edits: List[Edit] = Field(default_factory=list)
+
+
+EDITOR_SYSTEM = """You are the final copy editor of a blog post whose sections were written separately by different writers. Make it read as ONE coherent piece.
+
+Find and fix, in priority order:
+1. Repetition across sections: the same definition, explanation, example or opener phrasing appearing more than once. Rewrite or cut the later occurrence.
+2. Filler and chatbot phrasing: "you'll notice", "it's worth noting", "In today's...", "delve", "game-changer", "In conclusion", "Let's dive in".
+3. Abrupt jumps: where a section starts with no link to the previous one, rewrite its first sentence to connect them.
+4. Inconsistent terms (e.g. "B-tree" vs "Btree") — pick one.
+
+Return a list of targeted edits (at most 15). Each edit:
+- find: text copied EXACTLY, character for character, from the post. Keep it short (one sentence or less) and make sure it appears only once.
+- replace: the improved text. To delete, return an empty string.
+RULES: never edit headings (lines starting with #), code blocks, or image lines. Keep every citation marker like [2] exactly as is — if find contains [2], replace must contain [2] too. Don't change facts or numbers. If the post is already clean, return an empty list.
+"""
+
+_MARKER_RE = re.compile(r"\[\d{1,3}\]")
+
+
+def _tidy(md: str) -> str:
+    """Clean up after deletions: double spaces inside prose lines and extra blank
+    lines. Code blocks are left exactly as they are (indentation matters)."""
+    out = []
+    for is_code, chunk in citations._split_code(md):
+        if not is_code:
+            chunk = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", chunk)
+            chunk = re.sub(r"[ \t]+([.,;:!?])(?=\s|$)", r"\1", chunk)
+            chunk = re.sub(r"\n{3,}", "\n\n", chunk)
+        out.append(chunk)
+    return "".join(out)
+
+
+def _apply_edits(md: str, edits: List[Edit]) -> Tuple[str, int]:
+    """Apply only edits that are safe: exact single match, not in code or headings,
+    and no citation markers lost."""
+    applied = 0
+    for ed in edits:
+        find = ed.find
+        if not find or not find.strip() or "```" in find or md.count(find) != 1:
+            continue
+        line_start = md.rfind("\n", 0, md.find(find)) + 1
+        if md[line_start:].lstrip().startswith(("#", "![")):
+            continue
+        if sorted(_MARKER_RE.findall(find)) != sorted(_MARKER_RE.findall(ed.replace)):
+            continue  # would drop or invent citations
+        code_spans = [(m.start(), m.end()) for m in re.finditer(r"```.*?```", md, re.DOTALL)]
+        pos = md.find(find)
+        if any(a <= pos < b for a, b in code_spans):
+            continue
+        md = md.replace(find, ed.replace, 1)
+        applied += 1
+    return _tidy(md), applied
+
+
+def edit_post(state: State) -> dict:
+    md = state["merged_md"]
+    try:
+        plan = _invoke_structured(
+            EditPlan,
+            llm=smart_llm,
+            messages=[
+                SystemMessage(content=EDITOR_SYSTEM),
+                HumanMessage(content=f"<post>\n{md}\n</post>"),
+            ],
+            nudge="Return valid EditPlan JSON: a list 'edits' of {find, replace, reason}.",
+        )
+    except Exception:
+        # The editor is a polish step: never lose a finished blog because of it.
+        logger.exception("Editor pass failed; keeping the unedited post.")
+        return {"editor_edits": 0}
+    edited, applied = _apply_edits(md, plan.edits[:15])
+    logger.info("Editor: %d of %d proposed edits applied.", applied, len(plan.edits))
+    return {"merged_md": edited, "editor_edits": applied}
+
+
+# ---- Fact check: numbers the sources don't support ----
+class FactFix(BaseModel):
+    id: int = Field(..., description="The id of the flagged sentence.")
+    replacement: str = Field(..., description="Corrected sentence, or empty string to delete it.")
+
+
+class FactFixPlan(BaseModel):
+    fixes: List[FactFix] = Field(default_factory=list)
+
+
+FACT_FIX_SYSTEM = """You are a fact checker. Each flagged sentence below contains numbers that appear in NONE of the sources, so they are probably made up.
+
+For every flagged sentence return a fix:
+- If the sources contain the correct figure, rewrite the sentence with the figure from the sources, and keep or add its citation marker like [2].
+- Otherwise rewrite it without the unsupported specifics, keeping its point in qualitative terms ("much smaller", "faster"), never inventing new numbers.
+- If nothing true is left to say, return an empty replacement to delete it.
+{general_knowledge_rule}
+Keep the writing style. Use only the sources. Citation markers are numbers in square brackets like [2]; never write URLs.
+"""
+
+_GENERAL_KNOWLEDGE_RULE = (
+    "- Exception: if the number is standard technical knowledge, not a claim about the news, "
+    "products or benchmarks (e.g. 'HTTP 404', 'O(n²)', '64-bit', 'port 443'), return the sentence unchanged."
+)
+
+
+def verify_facts(state: State) -> dict:
+    mode = state.get("mode", "closed_book")
+    sources = [e.model_dump() for e in state.get("evidence", []) or []]
+    md = state["merged_md"]
+    if mode == "closed_book" or not sources:
+        return {"fact_stats": {"flagged": 0, "fixed": 0, "removed": 0, "remaining": 0}}
+
+    claims = grounding.find_unsupported(md, sources)
+    if not claims:
+        return {"fact_stats": {"flagged": 0, "fixed": 0, "removed": 0, "remaining": 0}}
+
+    claims = claims[:30]
+    flagged = "\n".join(
+        f"<sentence id=\"{i}\" unsupported=\"{', '.join(c.numbers)}\">{c.sentence}</sentence>"
+        for i, c in enumerate(claims)
+    )
+    source_text = "\n\n".join(
+        f"[{s['id']}] {s['title']}\n{(s.get('content') or s.get('snippet') or '')[:1200]}" for s in sources
+    )
+    rule = "" if mode == "open_book" else _GENERAL_KNOWLEDGE_RULE
+    try:
+        plan = _invoke_structured(
+            FactFixPlan,
+            llm=smart_llm,
+            messages=[
+                SystemMessage(content=FACT_FIX_SYSTEM.format(general_knowledge_rule=rule)),
+                HumanMessage(content=f"<sources>\n{source_text}\n</sources>\n\n<flagged>\n{flagged}\n</flagged>"),
+            ],
+            nudge="Return valid FactFixPlan JSON: a list 'fixes' of {id, replacement}.",
+        )
+        fixes = {f.id: f.replacement.strip() for f in plan.fixes}
+    except Exception:
+        logger.exception("Fact-fix pass failed; removing flagged sentences instead.")
+        fixes = {}
+
+    fixed = removed = 0
+    for i, c in enumerate(claims):
+        if md.count(c.sentence) != 1:
+            continue
+        new = fixes.get(i)
+        if new is not None and new == c.sentence and mode != "open_book":
+            continue  # judged standard technical knowledge
+        # Accept a rewrite only if it is itself supported; otherwise delete.
+        if new and not grounding.find_unsupported(new, sources):
+            md = md.replace(c.sentence, new, 1)
+            fixed += 1
+        else:
+            md = md.replace(c.sentence, "", 1)
+            removed += 1
+
+    md = _tidy(md)
+    remaining = len(grounding.find_unsupported(md, sources))
+    stats = {"flagged": len(claims), "fixed": fixed, "removed": removed, "remaining": remaining}
+    logger.info("Fact check: %s", stats)
+    return {"merged_md": md, "fact_stats": stats}
+
+
+def validate_citations(state: State) -> dict:
+    """Turn [n] into real links and delete links to non-sources. The References
+    section is built here but appended last (after images are placed)."""
+    sources = [e.model_dump() for e in state.get("evidence", []) or []]
+    md, report = citations.apply_citations(state["merged_md"], sources)
+    refs = citations.references_section(sources, report.cited_ids)
+    if report.links_removed or report.invalid_ids or report.fake_markers_removed:
+        logger.info("Citations cleaned: %s", report.as_dict())
+    return {"merged_md": md, "citation_stats": report.as_dict(), "references_md": refs}
 
 
 DECIDE_IMAGES_SYSTEM = """You are a technical art director deciding whether diagrams will materially improve comprehension.
@@ -668,29 +1036,34 @@ def decide_images(state: State) -> dict:
     plan = state["plan"]
     assert plan is not None
 
-    image_plan = _invoke_structured(
-        GlobalImagePlan,
-        [
-            SystemMessage(content=DECIDE_IMAGES_SYSTEM),
-            HumanMessage(
-                content=(
-                    f"<blog_context>\n"
-                    f"  <topic>{state['topic']}</topic>\n"
-                    f"  <blog_kind>{plan.blog_kind}</blog_kind>\n"
-                    f"  <audience>{plan.audience}</audience>\n"
-                    f"</blog_context>\n\n"
-                    f"<task>Review the blog below. Decide which diagrams (0–3) genuinely "
-                    f"aid comprehension. Return GlobalImagePlan with one spec per image, "
-                    f"each carrying an exact anchor phrase from the blog. Do NOT echo the "
-                    f"blog text back.</task>\n\n"
-                    f"<blog_markdown>\n{merged_md}\n</blog_markdown>"
-                )
-            ),
-        ],
-        nudge="Your previous output was rejected by schema validation. Return a valid "
-              "GlobalImagePlan: a list named 'images', each with placeholder, filename, "
-              "alt, caption, prompt, anchor, and valid size/quality enum values.",
-    )
+    try:
+        image_plan = _invoke_structured(
+            GlobalImagePlan,
+            [
+                SystemMessage(content=DECIDE_IMAGES_SYSTEM),
+                HumanMessage(
+                    content=(
+                        f"<blog_context>\n"
+                        f"  <topic>{state['topic']}</topic>\n"
+                        f"  <blog_kind>{plan.blog_kind}</blog_kind>\n"
+                        f"  <audience>{plan.audience}</audience>\n"
+                        f"</blog_context>\n\n"
+                        f"<task>Review the blog below. Decide which diagrams (0–3) genuinely "
+                        f"aid comprehension. Return GlobalImagePlan with one spec per image, "
+                        f"each carrying an exact anchor phrase from the blog. Do NOT echo the "
+                        f"blog text back.</task>\n\n"
+                        f"<blog_markdown>\n{merged_md}\n</blog_markdown>"
+                    )
+                ),
+            ],
+            nudge="Your previous output was rejected by schema validation. Return a valid "
+                  "GlobalImagePlan: a list named 'images', each with placeholder, filename, "
+                  "alt, caption, prompt, anchor, and valid size/quality enum values.",
+        )
+    except Exception:
+        # Images are optional: never lose a finished blog because of them.
+        logger.exception("Image planning failed; publishing without images.")
+        return {"md_with_placeholders": merged_md, "image_specs": []}
 
     specs = [img.model_dump() for img in image_plan.images]
     md_with_placeholders = _place_placeholders(merged_md, specs)
@@ -738,12 +1111,39 @@ def _safe_slug(title: str) -> str:
     return s or "blog"
 
 
+def new_output_dir(title: str) -> Path:
+    """A fresh folder per blog, so two blogs never share (or overwrite) images."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = config.OUTPUT_DIR / f"{_safe_slug(title)[:60]}-{stamp}"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _quality_stats(state: State) -> dict:
+    cs = state.get("citation_stats") or {}
+    fs = state.get("fact_stats") or {}
+    return {
+        "sources_cited": len(cs.get("cited") or []),
+        "links_removed": int(cs.get("links_removed") or 0) + int(cs.get("fake_markers_removed") or 0),
+        "editor_edits": int(state.get("editor_edits") or 0),
+        "facts_flagged": int(fs.get("flagged") or 0),
+        "facts_fixed": int(fs.get("fixed") or 0),
+        "facts_removed": int(fs.get("removed") or 0),
+        "facts_unsupported_remaining": int(fs.get("remaining") or 0),
+    }
+
+
 def generate_and_place_images(state: State) -> dict:
     plan = state["plan"]
     assert plan is not None
 
     md = state.get("md_with_placeholders") or state["merged_md"]
     image_specs = state.get("image_specs", []) or []
+    references = (state.get("references_md") or "").strip()
+
+    def _with_refs(text: str) -> str:
+        # References always go last, after any image appended at the end.
+        return text.rstrip() + ("\n\n" + references + "\n" if references else "\n")
 
     # Compute metadata
     word_count = _count_words(md)
@@ -751,9 +1151,11 @@ def generate_and_place_images(state: State) -> dict:
     section_count = len([line for line in md.splitlines() if line.startswith("## ")])
     has_code = "```" in md
 
+    out_dir = new_output_dir(plan.blog_title)
+
     if not image_specs:
-        filename = f"{_safe_slug(plan.blog_title)}.md"
-        Path(filename).write_text(md, encoding="utf-8")
+        md = _with_refs(md)
+        (out_dir / config.BLOG_FILENAME).write_text(md, encoding="utf-8")
         metadata = BlogMetadata(
             word_count=word_count,
             reading_time_minutes=reading_time,
@@ -761,10 +1163,12 @@ def generate_and_place_images(state: State) -> dict:
             has_code=has_code,
             has_images=False,
             generated_at=date.today().isoformat(),
+            **_quality_stats(state),
         )
-        return {"final": md, "metadata": metadata.model_dump()}
+        return {"final": md, "metadata": metadata.model_dump(), "output_dir": str(out_dir)}
 
-    images_dir = Path("images")
+    # Markdown links stay relative (images/x.png), so the folder is portable.
+    images_dir = out_dir / "images"
     images_dir.mkdir(exist_ok=True)
 
     images_placed = 0
@@ -791,8 +1195,8 @@ def generate_and_place_images(state: State) -> dict:
         md = md.replace(placeholder, img_md)
         images_placed += 1
 
-    filename = f"{_safe_slug(plan.blog_title)}.md"
-    Path(filename).write_text(md, encoding="utf-8")
+    md = _with_refs(md)
+    (out_dir / config.BLOG_FILENAME).write_text(md, encoding="utf-8")
 
     metadata = BlogMetadata(
         word_count=word_count,
@@ -801,17 +1205,24 @@ def generate_and_place_images(state: State) -> dict:
         has_code=has_code,
         has_images=images_placed > 0,
         generated_at=date.today().isoformat(),
+        **_quality_stats(state),
     )
-    return {"final": md, "metadata": metadata.model_dump()}
+    return {"final": md, "metadata": metadata.model_dump(), "output_dir": str(out_dir)}
 
 
 # build reducer subgraph
 reducer_graph = StateGraph(State)
 reducer_graph.add_node("merge_content", merge_content)
+reducer_graph.add_node("edit_post", edit_post)
+reducer_graph.add_node("verify_facts", verify_facts)
+reducer_graph.add_node("validate_citations", validate_citations)
 reducer_graph.add_node("decide_images", decide_images)
 reducer_graph.add_node("generate_and_place_images", generate_and_place_images)
 reducer_graph.add_edge(START, "merge_content")
-reducer_graph.add_edge("merge_content", "decide_images")
+reducer_graph.add_edge("merge_content", "edit_post")
+reducer_graph.add_edge("edit_post", "verify_facts")
+reducer_graph.add_edge("verify_facts", "validate_citations")
+reducer_graph.add_edge("validate_citations", "decide_images")
 reducer_graph.add_edge("decide_images", "generate_and_place_images")
 reducer_graph.add_edge("generate_and_place_images", END)
 reducer_subgraph = reducer_graph.compile()
